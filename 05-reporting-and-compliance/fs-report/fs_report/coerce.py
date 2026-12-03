@@ -29,35 +29,62 @@ def coerce_bool(value: Any) -> bool:
     return str(value).strip().lower() in ("true", "on", "1", "yes")
 
 
-def coerce_license_value(val: Any) -> str:
-    """Normalise a license field value into a comma-joined SPDX string.
+# Keys read from one license entry (a ``*LicenseDetails`` element, or a dict in
+# a license list), best first. ``spdx`` is the API's key (LicenseDetail.spdx);
+# ``spdxId`` / ``spdxid`` are alternate spellings of the same id; ``license`` is
+# the FULL DISPLAY NAME ("GNU General Public License v2.0"), so it comes after
+# every id key — preferring it would put prose in columns that carry SPDX ids;
+# ``name`` is the last resort (the ``{"name": "Sleepycat"}`` shape).
+LICENSE_ENTRY_KEYS: tuple[str, ...] = ("spdx", "spdxId", "spdxid", "license", "name")
 
-    Handles four real-world shapes returned by /public/v0/components:
-      - plain string ("Sleepycat", "MIT OR Apache-2.0")
-      - list of strings (["MIT", "Apache-2.0"])
-      - list of dicts with `spdx` / `license` / `name` keys
-        (e.g. [{"spdx": "Sleepycat", "name": "Sleepycat License"}])
-      - None / NaN / non-iterable scalars → ""
-    """
-    if val is None:
+# What Python / pandas print for a missing value. A cache or frame round trip
+# can turn a null into one of these strings; it is not a license. SPDX's own
+# ``NONE`` keyword (no license applies) is a value and is kept.
+_MISSING_TEXT = frozenset({"nan", "NaN", "None", "<NA>", "NaT"})
+
+
+def _license_text(value: Any) -> str:
+    if value is None:
         return ""
-    if isinstance(val, float):
-        if math.isnan(val):
-            return ""
-        return str(val).strip()
-    if isinstance(val, str):
-        return val.strip()
-    if isinstance(val, list):
-        parts: list[str] = []
-        for item in val:
-            if isinstance(item, str):
-                if item.strip():
-                    parts.append(item.strip())
-            elif isinstance(item, dict):
-                # Match the precedence used by component_list.extract_licenses_summary
-                # plus a `name` fallback for the {"name": "Sleepycat"} shape.
-                spdx = item.get("spdx") or item.get("license") or item.get("name") or ""
-                if isinstance(spdx, str) and spdx.strip():
-                    parts.append(spdx.strip())
-        return ", ".join(parts)
-    return str(val).strip()
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    text = str(value).strip()
+    return "" if text in _MISSING_TEXT else text
+
+
+def license_entry_text(entry: Any) -> str:
+    """One license entry as text: a dict read by `LICENSE_ENTRY_KEYS` (the first
+    non-blank string value), anything else as its stripped string. '' for a
+    blank or missing value.
+
+    Only a string value names a license: a nested structure
+    (``{"license": {"id": ...}}``) is skipped, never ``str()``'d into a repr.
+    """
+    if isinstance(entry, dict):
+        for key in LICENSE_ENTRY_KEYS:
+            value = entry.get(key)
+            text = _license_text(value) if isinstance(value, str) else ""
+            if text:
+                return text
+        return ""
+    return _license_text(entry)
+
+
+def coerce_license_value(val: Any) -> str:
+    """One license field's value as display text — the formatter every report
+    uses, so a field reads the same everywhere.
+
+    Handles the shapes /public/v0/components returns:
+      - plain string ("Sleepycat", "MIT OR Apache-2.0") → stripped, as-is
+      - list / tuple of strings or entries (["MIT", "Apache-2.0"],
+        a ``*LicenseDetails`` array) → each entry's text, de-duplicated in
+        order, comma-joined
+      - a single dict entry → read by key, never ``str()``'d into a repr
+      - None / NaN / a stringified missing value ("nan", "None") → ""
+
+    Dict entries are read by `LICENSE_ENTRY_KEYS`.
+    """
+    if isinstance(val, (list, tuple)):
+        parts = [license_entry_text(item) for item in val]
+        return ", ".join(dict.fromkeys(p for p in parts if p))
+    return license_entry_text(val)

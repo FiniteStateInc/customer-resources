@@ -25,6 +25,13 @@ Wire format for /cves/updates records:
     Notes (live, 2026-10-15):
       - A startDate..endDate window over 90 days is rejected with HTTP 400;
         ``fetch_cve_updates_window`` fetches longer windows in slices.
+      - A database-timeout or unidentified 504 is recovered by retrying
+        from the same start with a narrower window, down to single days
+        (``_SliceRecovery``); a 429 or identified platform timeout gets
+        bounded same-page retries. Only those recovery requests are paced
+        (at least 1s); ordinary pages are not. The run remembers the
+        narrowed window size (``_WindowMemory``), so the rest of the slice,
+        later slices and version pairs are requested in it.
       - Identical records repeat (a Jan-2026 window: 5,858 records, 1,111
         distinct); the fetch drops exact repeats. Paging is stable.
       - Severity and exploitMaturity values are lowercase; older records
@@ -36,12 +43,19 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import threading
+import weakref
+from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import pandas as pd
 
+from fs_report.api_client import _cancellable_sleep, _is_db_timeout, _retry_wait
 from fs_report.models import Config
 
 logger = logging.getLogger(__name__)
@@ -78,7 +92,11 @@ def _to_iso8601z(date_str: str | None) -> str | None:
 
 
 def _fetch_cve_updates(
-    api_client: Any, config: Config, errors: list[str] | None = None
+    api_client: Any,
+    config: Config,
+    errors: list[str] | None = None,
+    *,
+    check_cancel: Callable[[], None] | None = None,
 ) -> list[dict]:
     """Fetch all CVE updates for the run's period (``config`` start/end dates).
 
@@ -99,7 +117,7 @@ def _fetch_cve_updates(
     end_date = getattr(config, "end_date", None)
     failures: list[str] = []
     updates = fetch_cve_updates_window(
-        api_client, start_date, end_date, errors=failures
+        api_client, start_date, end_date, errors=failures, check_cancel=check_cancel
     )
     if errors is not None:
         errors.extend(failures)
@@ -149,6 +167,8 @@ def fetch_cve_updates_window(
     start_date: str | None,
     end_date: str | None,
     errors: list[str] | None = None,
+    *,
+    check_cancel: Callable[[], None] | None = None,
 ) -> list[dict]:
     """Fetch all CVE updates from /public/v0/cves/updates between two dates,
     with pagination.
@@ -162,11 +182,16 @@ def fetch_cve_updates_window(
     from "could not look".
 
     A window longer than the endpoint's 90-day cap is fetched as contiguous
-    slices. The result is all or nothing: a failed request fails the whole
-    window, returning no records (never the slices or pages fetched before
-    it, which would read as the full window's updates) and requesting no
-    later slice. Exact-duplicate records, which the endpoint repeats, are
-    dropped.
+    slices. A window the server times out on is narrowed and fetched again
+    (``_SliceRecovery``), and the narrower size is remembered for the rest
+    of the run on the same ``api_client`` — the rest of the slice, later
+    slices, later lookups — growing back as windows succeed
+    (``_WindowMemory``). The result is all or nothing: a request that fails
+    for good fails the whole window, returning no records (never the slices
+    or pages fetched before it, which would read as the full window's
+    updates) and requesting no later slice. Exact-duplicate records, which
+    the endpoint repeats, are dropped. ``check_cancel`` (raises to stop) is
+    called before every request and during every wait.
     """
     if api_client is None:
         return []
@@ -188,14 +213,34 @@ def fetch_cve_updates_window(
 
     results: list[dict] = []
     seen: set[str] = set()
+    memory = _window_memory(api_client)
     for slice_start, slice_end in _window_slices(start, end):
-        if not _fetch_window_slice(
-            api_client, url, slice_start, slice_end, results, seen, errors
-        ):
+        recovery = _SliceRecovery(api_client, check_cancel, memory)
+        try:
+            staged = recovery.fetch_slice(url, slice_start, slice_end)
+        except _LookupFailed as exc:
+            message = str(exc)
+            logger.warning(
+                "Could not fetch CVE updates for %s to %s (failed on %s to %s, "
+                "offset=%d): %s",
+                slice_start,
+                slice_end,
+                exc.start,
+                exc.end,
+                exc.offset,
+                message,
+            )
+            if errors is not None:
+                errors.append(message)
             # A failed slice fails the window. Partial records would read as
             # the whole window's updates — a silent undercount — so none are
             # returned, and later slices are not worth the requests.
             return []
+        for record in staged:
+            key = json.dumps(record, sort_keys=True, default=str)
+            if key not in seen:
+                seen.add(key)
+                results.append(record)
 
     logger.debug("Fetched %d CVE updates for period %s to %s", len(results), start, end)
     return results
@@ -205,9 +250,9 @@ def _window_slices(start: str, end: str) -> list[tuple[str, str]]:
     """Split ``start``..``end`` into consecutive windows the endpoint accepts.
 
     The endpoint rejects windows longer than ``_MAX_WINDOW_DAYS`` with HTTP
-    400. ``startDate`` is exclusive and ``endDate`` inclusive, so slices that
-    share a boundary neither overlap nor leave a gap. A window that is short
-    enough — or empty or reversed, which the endpoint answers with no
+    400. Its ``startDate`` is exclusive and ``endDate`` inclusive, so each
+    slice starts at the previous slice's end and a record on the boundary is
+    fetched once. A window within the cap — or a reversed one, which has no
     records — is sent as it is.
     """
     lo, hi = pd.Timestamp(start), pd.Timestamp(end)
@@ -215,11 +260,11 @@ def _window_slices(start: str, end: str) -> list[tuple[str, str]]:
     if hi - lo <= step:
         return [(start, end)]
     slices: list[tuple[str, str]] = []
-    while hi - lo > step:
-        nxt = lo + step
-        slices.append((_format_z(lo), _format_z(nxt)))
-        lo = nxt
-    slices.append((_format_z(lo), end))
+    cur = lo
+    while cur < hi:
+        nxt = min(cur + step, hi)
+        slices.append((_format_z(cur), _format_z(nxt)))
+        cur = nxt
     return slices
 
 
@@ -227,82 +272,337 @@ def _format_z(ts: pd.Timestamp) -> str:
     return ts.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _fetch_window_slice(
-    api_client: Any,
-    url: str,
-    start: str,
-    end: str,
-    results: list[dict],
-    seen: set[str],
-    errors: list[str] | None,
-) -> bool:
-    """Page one slice into ``results``, skipping records already in ``seen``.
+# Minimum seconds before each request of a slice in recovery; a larger
+# ``request_delay`` wins. Ordinary requests are not paced by this.
+_RECOVERY_PACE = 1.0
+# Same-page retries for a 429 or an identified platform timeout.
+_SAME_PAGE_RETRIES = 2
+# Longest server cooldown waited out. A longer Retry-After fails the lookup
+# rather than retrying before the server allows it.
+_MAX_COOLDOWN = 120.0
+# Platform (gateway/function) timeout codes: the request ran out of time at
+# the edge, not in the database, so the same page is retried and the window
+# is not split. HELIX-2940 (2026-11-04) traced every observed 504 on this
+# route to the database statement timeout (8 s), which splits. The platform
+# limit is 300 s, beyond this fetcher's 60 s request timeout, so a slow
+# window reaches this retry only if a gateway in front answers sooner; past
+# 60 s the client times out and the lookup fails.
+_PLATFORM_TIMEOUT_CODES = frozenset(
+    {"FUNCTION_INVOCATION_TIMEOUT", "EDGE_FUNCTION_INVOCATION_TIMEOUT"}
+)
+_PLATFORM_TIMEOUT_MARKERS = (
+    "FUNCTION_INVOCATION_TIMEOUT",
+    "EDGE_FUNCTION_INVOCATION_TIMEOUT",
+    "GATEWAY_TIMEOUT",
+)
 
-    The endpoint repeats identical records (one Jan-2026 window held 5,858
-    records for 1,110 CVEs), and every consumer counts records, so an exact
-    repeat is dropped. Records that differ in any field — another change of
-    the same CVE, or the same change for other projects — are kept.
 
-    Returns False when a request failed (logged, and appended to
-    ``errors`` when given).
+class _LookupFailed(Exception):
+    """A terminal lookup failure; cancellation never uses this path.
+
+    Carries the window and offset of the request that failed, which after a
+    timeout is narrower than the slice being fetched.
     """
-    params: dict[str, Any] = {
-        "startDate": start,
-        "endDate": end,
-        "limit": 100,
-        "offset": 0,
-    }
-    while True:
-        try:
-            response = api_client.client.get(url, params=params, timeout=60)
-            response.raise_for_status()
-            payload = response.json()
-            # Endpoint returns either a bare list or {"data": [...]}.
-            if isinstance(payload, dict) and "data" in payload:
-                batch = payload["data"]
-            elif isinstance(payload, list):
-                batch = payload
-            else:
-                batch = []
-        except Exception as exc:  # noqa: BLE001
-            message = _request_error_message(exc)
-            logger.warning(
-                "Could not fetch CVE updates for %s to %s (offset=%d): %s",
-                start,
-                end,
-                params["offset"],
-                message,
+
+    def __init__(self, message: str, start: str, end: str, offset: int) -> None:
+        super().__init__(message)
+        self.start = start
+        self.end = end
+        self.offset = offset
+
+
+class _WindowTimedOut(Exception):
+    """A database or unidentified 504 on one window: the caller narrows the
+    window and tries again from the same start."""
+
+    def __init__(self, message: str, offset: int) -> None:
+        super().__init__(message)
+        self.offset = offset
+
+
+def _response_body(response: Any) -> str:
+    """The response text, or "" when there is none or it cannot be read."""
+    if response is None:
+        return ""
+    try:
+        return response.text or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _window_days(start: str, end: str) -> int:
+    """Length of ``start``..``end`` in whole days, a part day counting as one."""
+    lo, hi = pd.Timestamp(start), pd.Timestamp(end)
+    return math.ceil((hi - lo) / pd.Timedelta(days=1))
+
+
+# Clean windows at the remembered size before it doubles. Doubled again
+# each time a larger window tried after a growth times out, up to the cap,
+# so a server that keeps refusing the bigger size is probed less and less.
+_GROW_AFTER = 2
+_GROW_AFTER_MAX = 8
+
+
+@dataclass
+class _WindowMemory:
+    """The window size, in days, this run requests CVE updates in.
+
+    ``days`` is None until a window times out: requests then use the full
+    slice (up to 90 days), as they always have. A window of ``n`` days that
+    times out sets ``days`` to ``n // 2`` (at least 1), and the walk goes on
+    from the same start in windows of that size — the rest of the slice,
+    later slices and later version pairs alike — instead of each starting
+    again from its full window and paying the 90 → 45 → … → 1 day timeouts.
+    A one-day window that times out leaves ``days`` at 1, so in a total
+    outage each later lookup fails after one timed-out request, not seven.
+
+    It grows back: after ``grow_after`` consecutive windows of the
+    remembered size complete, ``days`` doubles, returning to full slices
+    (None) once it reaches 90 days; that can happen within one long lookup.
+    The growth is a probe: a window larger than the size grown from that
+    then times out narrows ``days`` again and doubles ``grow_after`` (up to
+    ``_GROW_AFTER_MAX``). Only database or unidentified 504s narrow it;
+    429s, platform timeouts and other failures leave it alone. A narrower
+    window means more requests per lookup, and the lookup stays all or
+    nothing: any request that fails for good fails it.
+    """
+
+    days: int | None = None
+    clean: int = 0
+    grow_after: int = _GROW_AFTER
+    # The size ``days`` last grew from, until a larger window completes.
+    probe_from: int | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def start_days(self) -> int | None:
+        with self.lock:
+            return self.days
+
+    def timed_out(self, size: int) -> None:
+        """A window of ``size`` days (at least 1) timed out."""
+        with self.lock:
+            if self.probe_from is not None and size > self.probe_from:
+                self.grow_after = min(self.grow_after * 2, _GROW_AFTER_MAX)
+            self.probe_from = None
+            self.clean = 0
+            narrowed = max(1, size // 2)
+            if self.days is None or narrowed < self.days:
+                self.days = narrowed
+                logger.info(
+                    "A %d-day CVE-updates window timed out; requesting "
+                    "%d-day windows from here on this run",
+                    size,
+                    narrowed,
+                )
+
+    def served(self, size: float) -> None:
+        """A window ``size`` days long completed without a timeout."""
+        with self.lock:
+            if self.probe_from is not None and size > self.probe_from:
+                self.probe_from = None
+            if self.days is None or size < self.days:
+                return
+            self.clean += 1
+            if self.clean < self.grow_after:
+                return
+            self.clean = 0
+            self.probe_from = self.days
+            grown = self.days * 2
+            self.days = None if grown >= _MAX_WINDOW_DAYS else grown
+            logger.debug(
+                "CVE-updates windows grow to %s",
+                "full slices" if self.days is None else f"{self.days} days",
             )
-            if errors is not None:
-                errors.append(message)
-            return False
 
-        if not batch:
-            return True
 
-        for record in batch:
-            key = json.dumps(record, sort_keys=True, default=str)
-            if key not in seen:
-                seen.add(key)
-                results.append(record)
+# One memory per API client, so it lasts as long as the run that owns the
+# client and a new client (a new run) starts from full windows.
+_WINDOW_MEMORIES: weakref.WeakKeyDictionary[Any, _WindowMemory] = (
+    weakref.WeakKeyDictionary()
+)
+_WINDOW_MEMORIES_LOCK = threading.Lock()
 
-        if len(batch) < 100:
-            return True
 
-        params["offset"] += 100
+def _window_memory(api_client: Any) -> _WindowMemory:
+    """The run's window memory for ``api_client`` (a fresh, unshared one when
+    the client cannot be weakly referenced)."""
+    with _WINDOW_MEMORIES_LOCK:
+        try:
+            memory = _WINDOW_MEMORIES.get(api_client)
+            if memory is None:
+                memory = _WindowMemory()
+                _WINDOW_MEMORIES[api_client] = memory
+        except TypeError:
+            return _WindowMemory()
+    return memory
+
+
+@dataclass
+class _SliceRecovery:
+    """Fetch one slice, recovering from server timeouts.
+
+    Requests go out unpaced, as an ordinary lookup's pages always have, until
+    the slice's first failure. From then on the slice is in recovery and each
+    request waits at least ``_RECOVERY_PACE`` seconds (``request_delay`` when
+    larger). ``fetch_slice`` walks the slice in consecutive windows of the
+    run's remembered size (``_WindowMemory``; the whole slice when nothing is
+    remembered). A database-timeout or unidentified 504 discards that
+    window's pages and retries from the same start with a window a whole
+    number of days long (about half), down to single days; a one-day window
+    that times out fails the lookup. A 429 or an identified platform timeout
+    retries the same page up to ``_SAME_PAGE_RETRIES`` times, honouring
+    Retry-After.
+    """
+
+    api_client: Any
+    check_cancel: Callable[[], None] | None
+    memory: _WindowMemory = field(default_factory=_WindowMemory)
+    recovering: bool = False
+
+    def _pace(self) -> float:
+        delay = getattr(self.api_client, "request_delay", 0.0)
+        if not isinstance(delay, (int, float)) or not math.isfinite(delay):
+            delay = 0.0
+        return max(_RECOVERY_PACE, float(delay))
+
+    def _before_request(self, cooldown: float) -> None:
+        if self.check_cancel is not None:
+            self.check_cancel()
+        if self.recovering:
+            _cancellable_sleep(max(self._pace(), cooldown), self.check_cancel)
+
+    def fetch_slice(self, url: str, start: str, end: str) -> list[dict]:
+        """Fetch one slice in consecutive windows, all or nothing."""
+        lo, hi = pd.Timestamp(start), pd.Timestamp(end)
+        staged: list[dict] = []
+        cur, cur_text = lo, start
+        while True:
+            days = self.memory.start_days()
+            if days is None or cur + pd.Timedelta(days=days) >= hi:
+                nxt, nxt_text = hi, end
+            else:
+                nxt = cur + pd.Timedelta(days=days)
+                nxt_text = _format_z(nxt)
+            size = _window_days(cur_text, nxt_text)
+            try:
+                staged.extend(self.fetch(url, cur_text, nxt_text))
+            except _WindowTimedOut as timeout:
+                if size >= 1:
+                    self.memory.timed_out(size)
+                if size <= 1:
+                    raise _LookupFailed(
+                        str(timeout), cur_text, nxt_text, timeout.offset
+                    ) from timeout.__cause__
+                continue
+            # Growth needs a window at least the remembered size, measured
+            # exactly: a few hours do not prove a whole day.
+            self.memory.served((nxt - cur) / pd.Timedelta(days=1))
+            if nxt >= hi:
+                return staged
+            cur, cur_text = nxt, nxt_text
+
+    def fetch(self, url: str, start: str, end: str) -> list[dict]:
+        # Stage locally: a timeout on any page invalidates this window's
+        # pages before a narrower window starts again at offset zero.
+        staged: list[dict] = []
+        offset = 0
+        retries = 0
+        cooldown = 0.0
+        while True:
+            self._before_request(cooldown)
+            cooldown = 0.0
+            params = {
+                "startDate": start,
+                "endDate": end,
+                "limit": 100,
+                "offset": offset,
+            }
+            try:
+                response = self.api_client.client.get(url, params=params, timeout=60)
+                response.raise_for_status()
+                payload = response.json()
+                # Endpoint returns either a bare list or {"data": [...]}.
+                if isinstance(payload, dict) and "data" in payload:
+                    batch = payload["data"]
+                elif isinstance(payload, list):
+                    batch = payload
+                else:
+                    batch = []
+            except Exception as failure:  # noqa: BLE001
+                # Only HTTP/decoding work is caught. Stop checks and waits are
+                # outside this try, so the runner's cancellation propagates.
+                self.recovering = True
+                failed = getattr(failure, "response", None)
+                status = getattr(failed, "status_code", None)
+                if status == 504 and not _is_platform_timeout(failed):
+                    raise _WindowTimedOut(
+                        _request_error_message(failure), offset
+                    ) from failure
+                if (
+                    failed is not None
+                    and status in (429, 504)
+                    and retries < _SAME_PAGE_RETRIES
+                ):
+                    cooldown = _feed_retry_wait(
+                        failed.headers.get("Retry-After"), retries
+                    )
+                    if cooldown > _MAX_COOLDOWN:
+                        raise _LookupFailed(
+                            f"CVE update server asked to wait {cooldown:.0f}s, "
+                            f"over the {_MAX_COOLDOWN:.0f}s limit: "
+                            f"{_request_error_message(failure)}",
+                            start,
+                            end,
+                            offset,
+                        ) from failure
+                    retries += 1
+                    continue
+                raise _LookupFailed(
+                    _request_error_message(failure), start, end, offset
+                ) from failure
+
+            staged.extend(batch)
+            if len(batch) < 100:
+                return staged
+            offset += len(batch)
+            retries = 0
+
+
+def _is_platform_timeout(response: Any) -> bool:
+    """True when a 504 names a gateway/function timeout and not a database
+    one: the same page is retried instead of the window being split."""
+    body = _response_body(response)
+    if _is_db_timeout(body):
+        return False
+    code = str(response.headers.get("x-vercel-error", "")).upper()
+    return code in _PLATFORM_TIMEOUT_CODES or any(
+        marker in body for marker in _PLATFORM_TIMEOUT_MARKERS
+    )
+
+
+def _feed_retry_wait(value: str | None, retries: int) -> float:
+    """Honor delta seconds and HTTP dates without clamping server cooldowns."""
+    if value:
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                at = parsedate_to_datetime(value)
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=UTC)
+                seconds = max(0.0, (at - datetime.now(UTC)).total_seconds())
+            except (ValueError, TypeError, OverflowError):
+                seconds = -1
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    return _retry_wait(None, retries)
 
 
 def _request_error_message(exc: Exception) -> str:
     """The exception text plus the response body when there is one: httpx's
     ``raise_for_status`` message omits the body, which is where the endpoint
     says why it refused (e.g. "CVE update windows may not exceed 90 days")."""
-    response = getattr(exc, "response", None)
-    body = ""
-    if response is not None:
-        try:
-            body = (response.text or "").strip()
-        except Exception:  # noqa: BLE001
-            body = ""
+    body = _response_body(getattr(exc, "response", None)).strip()
     if not body:
         return str(exc)
     return f"{exc} — {body[:500]}"

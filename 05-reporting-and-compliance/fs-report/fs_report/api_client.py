@@ -29,8 +29,11 @@ import os
 import random
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from json.decoder import JSONDecodeError
 from typing import Any, NamedTuple, cast
 
@@ -62,6 +65,24 @@ def _cancellable_sleep(seconds: float, check_cancel: Callable[[], None] | None) 
         left -= 0.5
 
 
+def _requested_wait(retry_after: str | None) -> float | None:
+    """The wait a ``Retry-After`` asks for, clamped to 120 s; None when the
+    header is absent or unusable (non-numeric, negative, NaN, infinite)."""
+    if not retry_after:
+        return None
+    try:
+        requested = float(retry_after)
+    except (TypeError, ValueError):
+        return None
+    # A server may ask for something unusable: negative, NaN, infinite, or
+    # an hour. Honour the request only within the same bounds the ladder
+    # obeys — an unusable value falls back rather than reaching time.sleep,
+    # which would itself raise on a negative or non-finite wait.
+    if not math.isfinite(requested) or requested < 0:
+        return None
+    return min(requested, 120.0)
+
+
 def _retry_wait(retry_after: str | None, retry_count: int) -> float:
     """Seconds to wait before re-asking a server that failed a retryable call.
 
@@ -73,20 +94,46 @@ def _retry_wait(retry_after: str | None, retry_count: int) -> float:
     ceiling the ladder obeys. Every paginator routes its pacing through here, so
     one header behaves the same way whatever the cache mode.
     """
-    ladder = float(min(30 * (retry_count + 1), 120))
-    if retry_after:
-        try:
-            requested = float(retry_after)
-        except (TypeError, ValueError):
-            return ladder
-        # A server may ask for something unusable: negative, NaN, infinite, or
-        # an hour. Honour the request only within the same bounds the ladder
-        # obeys — an unusable value falls back rather than reaching time.sleep,
-        # which would itself raise on a negative or non-finite wait.
-        if not math.isfinite(requested) or requested < 0:
-            return ladder
-        return min(requested, 120.0)
-    return ladder
+    requested = _requested_wait(retry_after)
+    if requested is not None:
+        return requested
+    return float(min(30 * (retry_count + 1), 120))
+
+
+def _row_key(row: dict[str, Any]) -> str:
+    """What makes a list row the same row when it is served twice: its id, or,
+    for a row without one, the whole row (key order ignored)."""
+    rid = row.get("id")
+    if rid is not None and rid != "":
+        return f"id:{rid}"
+    return "row:" + json.dumps(row, sort_keys=True, default=str)
+
+
+class _PageRejected(Exception):
+    """A parallel page that does not hold what the server's count says."""
+
+
+class _PageAbandoned(Exception):
+    """A queued parallel page not sent because another page already failed."""
+
+
+# What a parallel page fails with that sends the fetch to the sequential
+# pager rather than out of it.
+_PAGE_FAILURES = (_PageRejected, httpx.HTTPError, ValueError)
+
+
+def _is_overload(exc: BaseException) -> bool:
+    """A failure that may be the burst's own load: a timeout or connection
+    error, a 429, or a 5xx other than a database timeout (request cost, see
+    ``_plan_page_retry``)."""
+    if isinstance(exc, httpx.TransportError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status == 429 or (
+            status >= 500 and not _is_db_timeout(exc.response.text)
+        )
+    return False
 
 
 # Page sizes a paginated fetch falls back through when the server reports it
@@ -102,10 +149,16 @@ _PAGE_SIZE_LADDER = (10000, 5000, 2000, 1000)
 # Retries allowed once the page size is already at the ladder's floor. A DB
 # timeout on a 1,000-row page may still be a genuinely transient blip, so give
 # it a couple of paced attempts — but not the full 8-deep ladder, which spent
-# 13 minutes on a query that was never going to complete.
+# 13 minutes on a query that was never going to complete. A caller that can
+# split its query passes a 0 budget instead (``db_timeout_floor_retries``):
+# when even the first page times out, splitting helps and waiting does not.
 _DB_TIMEOUT_FLOOR_RETRIES = 2
 
 _DB_TIMEOUT_MARKER = "database query timed out"
+
+# --request-delay's default. A delay raised above it asks for gentler traffic
+# than a parallel fetch gives, so strict fetches then go page by page.
+_DEFAULT_REQUEST_DELAY = 0.5
 
 
 def _is_db_timeout(body: str | None) -> bool:
@@ -121,12 +174,84 @@ def _is_db_timeout(body: str | None) -> bool:
     return _DB_TIMEOUT_MARKER in body.lower()
 
 
+#: Sort sent on a full /findings fetch that names none. With no sort the
+#: platform orders by risk score, and a selective filter (one project version,
+#: one CVE) then walks the org's findings in risk order until the database
+#: times out, at any page size: one CVE with a single finding 504'd at
+#: limit=1 (CST-1007), and one 541-finding version at every page size
+#: (CST-1011). Sorted by detection date both came back in about 2 s. The
+#: platform adds ``id`` as a tiebreaker after any sort, so offset paging stays
+#: stable.
+FINDINGS_FULL_FETCH_SORT = "detected:desc"
+
+_FINDINGS_LIST_ENDPOINT = "/public/v0/findings"
+
+
+def _id_key(ident: Any) -> tuple[int, int, str]:
+    """Order ids as the platform does. Findings ids are UUIDs, whose text
+    order is the server's order; a numeric id (an int, or digits read back
+    from the SQLite cache, which stores ids as text) orders numerically."""
+    if isinstance(ident, bool) or ident is None:
+        return (2, 0, "")
+    if isinstance(ident, int):
+        return (0, ident, "")
+    text = str(ident)
+    if text.isdigit():
+        return (0, int(text), "")
+    return (1, 0, text)
+
+
+def in_default_findings_order(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Put fully fetched findings in the platform's default order: risk,
+    highest first and missing last, then ``id``.
+
+    A fetch sent with :data:`FINDINGS_FULL_FETCH_SORT` only to keep the
+    database fast gets the same rows in another order; reports that keep a
+    first or top-N row must not change because of it. Applied to cached and
+    fresh rows alike, so a warm and a cold run agree.
+
+    Checked live against full unsorted fetches (three versions, up to 35,968
+    rows): same rows, same order, except within the tail of findings whose
+    ``risk`` reads 0. The server orders a stored 0 before a missing score,
+    but the API reports both as 0, so that tail is in plain id order here.
+    """
+
+    def key(row: dict[str, Any]) -> tuple[bool, float, tuple[int, int, str]]:
+        risk = row.get("risk")
+        try:
+            r = float(risk) if risk is not None else None
+        except (TypeError, ValueError):
+            r = None
+        return (r is None, -(r or 0.0), _id_key(row.get("id")))
+
+    return sorted(rows, key=key)
+
+
+def _with_findings_sort(query: Any) -> tuple[Any, bool]:
+    """``query`` with :data:`FINDINGS_FULL_FETCH_SORT`, when it is a /findings
+    list query that names no sort; and whether that was done. A query that
+    names a sort keeps it, and its order."""
+    endpoint = str(getattr(query, "endpoint", "") or "").rstrip("/")
+    params = getattr(query, "params", None)
+    if endpoint != _FINDINGS_LIST_ENDPOINT or params is None:
+        return query, False
+    if getattr(params, "sort", None):
+        return query, False
+    if not hasattr(query, "model_copy"):
+        return query, False
+    sorted_query = query.model_copy(
+        update={"params": params.model_copy(update={"sort": FINDINGS_FULL_FETCH_SORT})}
+    )
+    return sorted_query, True
+
+
 def is_db_timeout_error(error: BaseException) -> bool:
     """True when a fetch failed because the backend's own query timed out.
 
     That is a 5xx whose body says so, raised once the paginator has narrowed
-    to its smallest page and retried there: a smaller page did not help, so
-    only a cheaper query can. Callers that can split their query (fewer
+    to its smallest page and spent its floor retries there (none, for a first
+    page, when the caller passed a 0 budget because it will split): a smaller
+    page did not help, so only a cheaper query can. Callers that can split their query (fewer
     versions per request) use this to decide to. Read from the flag set where
     the full body was in hand, never re-sniffed from the (truncated) message.
     """
@@ -178,12 +303,21 @@ def _plan_page_retry(
     retry_count: int,
     db_floor_retries: int,
     max_retries: int,
+    floor_retries: int = _DB_TIMEOUT_FLOOR_RETRIES,
 ) -> _PageRetryPlan:
     """Decide how a paginator should respond to a retryable page error.
 
     Pure so the policy can be tested without a server. ``retry_count`` and
     ``db_floor_retries`` are the counts BEFORE this failure, so the caller
     increments only for the branch the plan actually selects.
+
+    ``floor_retries`` is the paced-retry budget at the smallest page. A caller
+    that can split its query (a batch of several versions) passes 0: when even
+    the first page cannot be served, fewer versions per query is what fixes
+    it, and the floor's 30 s + 60 s waits only delay that. Past the first page
+    (offset > 0) the query has been served, so a timeout there may be a
+    transient blip, and splitting would throw away every page already
+    fetched: a 0 budget keeps the default paced retries there.
 
     Every paginated path routes its retry policy through here, so the SQLite,
     no-cache and legacy-JSON loops cannot drift apart on it.
@@ -205,7 +339,19 @@ def _plan_page_retry(
                     f"Narrowing to limit={narrowed} and retrying."
                 ),
             )
-        if db_floor_retries >= _DB_TIMEOUT_FLOOR_RETRIES:
+        if floor_retries <= 0 and offset == 0:
+            return _PageRetryPlan(
+                action="abort",
+                limit=limit,
+                wait=0.0,
+                message=(
+                    f"Database query timed out at offset {offset} on the "
+                    f"smallest page size (limit={limit}). Not retrying at this "
+                    f"size: the caller splits the request rather than waiting."
+                ),
+            )
+        budget = floor_retries if floor_retries > 0 else _DB_TIMEOUT_FLOOR_RETRIES
+        if db_floor_retries >= budget:
             return _PageRetryPlan(
                 action="abort",
                 limit=limit,
@@ -213,7 +359,7 @@ def _plan_page_retry(
                 message=(
                     f"Database query timed out at offset {offset} on the "
                     f"smallest page size (limit={limit}) after "
-                    f"{_DB_TIMEOUT_FLOOR_RETRIES} retries. Narrowing the "
+                    f"{budget} retries. Narrowing the "
                     f"request did not help and waiting will not either. "
                     f"Aborting."
                 ),
@@ -226,7 +372,7 @@ def _plan_page_retry(
             message=(
                 f"Database query timed out at offset {offset} on the smallest "
                 f"page size (limit={limit}). Waiting {wait:.0f}s (floor retry "
-                f"{db_floor_retries + 1}/{_DB_TIMEOUT_FLOOR_RETRIES})..."
+                f"{db_floor_retries + 1}/{budget})..."
             ),
         )
 
@@ -326,10 +472,13 @@ class APIClient:
         self.cache = cache or DataCache()
         self.cache_ttl = cache_ttl
         self.cache_refresh = cache_refresh
-        self.request_delay = getattr(config, "request_delay", 0.5)
+        self.request_delay = getattr(config, "request_delay", _DEFAULT_REQUEST_DELAY)
         # Track retries in the most recent fetch call so callers (e.g. the
         # version-batching loop) can adapt cooldowns after server errors.
         self.last_fetch_retries: int = 0
+        # Set once a parallel fetch meets a sign of overload (see
+        # _fetch_all_parallel): every later strict fetch goes page by page.
+        self._parallel_off = False
         # Page size this client has learned an endpoint cannot serve, per
         # endpoint, for the life of the run. A narrowing is otherwise a local
         # in one paginator call, and the version-batching loop issues ONE call
@@ -403,6 +552,17 @@ class APIClient:
         previous = self._learned_page_size.get(endpoint)
         if previous is None or limit < previous:
             self._learned_page_size[endpoint] = limit
+
+    def allows_parallel(self) -> bool:
+        """Whether concurrent requests are welcome on this client.
+
+        False once the operator raised ``request_delay`` above its default
+        (gentler traffic than a burst) or a parallel fetch met a sign of
+        overload (``_parallel_off``). The strict pager reads it, and so do
+        per-item fan-outs (SBOM Export's match-evidence lookups), which then
+        go one at a time with ``request_delay`` between them.
+        """
+        return not self._parallel_off and self.request_delay <= _DEFAULT_REQUEST_DELAY
 
     def fetch_data(
         self,
@@ -590,6 +750,8 @@ class APIClient:
         skip_cache_store: bool = False,
         strict: bool = False,
         check_cancel: Callable[[], None] | None = None,
+        parallel_pages: int = 0,
+        db_timeout_floor_retries: int | None = None,
     ) -> list[dict]:
         """
         Fetch all paginated results with robust retry, progress logging, and resume support.
@@ -611,37 +773,106 @@ class APIClient:
             check_cancel: strict only. Called before each page and during
                             waits; it raises to stop the fetch (the engine's
                             ReportCancelled).
+            parallel_pages: strict only. Fetch pages this many at a time (see
+                            _fetch_all_parallel); 0 = one after another. After
+                            an overload error this client fetches one after
+                            another for the rest of its life; with a
+                            request_delay raised above its default, always.
             skip_cache_store: If True, bypass SQLite cache read/write entirely.
                             Used when the caller handles per-entity caching (e.g., per-version
                             storage after batch fetch) to avoid duplicating data in SQLite.
+            db_timeout_floor_retries: Paced retries for a database timeout at
+                            the smallest page size (None: the default, 2). A
+                            caller that splits its query on that error passes
+                            0, so a first page too expensive to serve is split
+                            at once rather than after waits that do not help
+                            it. A timeout past the first page (offset > 0)
+                            keeps the default retries, since a split would
+                            fetch the earlier pages again.
         """
+        # The fetch reads to the end, so wire order does not matter: a
+        # findings query with no sort is sent sorted by detection date, which
+        # the database serves fast, and its rows handed back in the default
+        # order. (A non-strict fetch can stop early on a page of nothing but
+        # rows already seen; with the server's id tiebreak that should not
+        # happen, and strict fetches raise on a short count instead.)
+        query, restore_order = _with_findings_sort(query)
+        rows = self._fetch_all_with_resume(
+            query,
+            progress_file,
+            max_retries,
+            show_progress,
+            skip_cache_store,
+            strict,
+            check_cancel,
+            parallel_pages,
+            db_timeout_floor_retries,
+        )
+        return in_default_findings_order(rows) if restore_order else rows
+
+    def _fetch_all_with_resume(
+        self,
+        query: Any,
+        progress_file: str | None,
+        max_retries: int,
+        show_progress: bool,
+        skip_cache_store: bool,
+        strict: bool,
+        check_cancel: Callable[[], None] | None,
+        parallel_pages: int,
+        db_timeout_floor_retries: int | None,
+    ) -> list[dict]:
+        """fetch_all_with_resume's body, for the query as it is sent."""
         # Reset retry counter so callers can check after the fetch completes
         self.last_fetch_retries = 0
+        floor_retries = (
+            _DB_TIMEOUT_FLOOR_RETRIES
+            if db_timeout_floor_retries is None
+            else db_timeout_floor_retries
+        )
 
         if strict:
+            if parallel_pages > 1 and self.allows_parallel():
+                rows = self._fetch_all_parallel(query, parallel_pages, check_cancel)
+                if rows is not None:
+                    return rows
             return self._fetch_all_no_cache(
                 query,
                 max_retries,
                 show_progress,
                 strict=True,
                 check_cancel=check_cancel,
+                floor_retries=floor_retries,
             )
 
         # Use SQLite cache if available (unless caller is handling storage)
         if self.sqlite_cache is not None and not skip_cache_store:
-            return self._fetch_all_with_sqlite(query, max_retries, show_progress)
+            return self._fetch_all_with_sqlite(
+                query, max_retries, show_progress, floor_retries=floor_retries
+            )
 
         # Bypass SQLite: fetch from API with pagination and retry logic (no SQLite read/write)
         if self.sqlite_cache is not None and skip_cache_store:
-            return self._fetch_all_no_cache(query, max_retries, show_progress)
+            return self._fetch_all_no_cache(
+                query, max_retries, show_progress, floor_retries=floor_retries
+            )
 
         # Fall back to legacy JSON-based progress
         return self._fetch_all_with_json_progress(
-            query, progress_file, max_retries, show_progress
+            query,
+            progress_file,
+            max_retries,
+            show_progress,
+            floor_retries=floor_retries,
         )
 
     def _fetch_all_with_sqlite(
-        self, query: Any, max_retries: int = 8, show_progress: bool = True
+        self,
+        query: Any,
+        max_retries: int = 8,
+        show_progress: bool = True,
+        *,
+        floor_retries: int = _DB_TIMEOUT_FLOOR_RETRIES,
     ) -> list[dict]:
         """
         Fetch all paginated results using the SQLite cache. Caches only complete
@@ -686,7 +917,9 @@ class APIClient:
             self.logger.info(
                 f"Another run is fetching {endpoint}; fetching it without the cache"
             )
-            return self._fetch_all_no_cache(query, max_retries, show_progress)
+            return self._fetch_all_no_cache(
+                query, max_retries, show_progress, floor_retries=floor_retries
+            )
         offset = 0
 
         # Fetch remaining data
@@ -769,6 +1002,7 @@ class APIClient:
                         retry_count=retry_count,
                         db_floor_retries=db_floor_retries,
                         max_retries=max_retries,
+                        floor_retries=floor_retries,
                     )
                     if plan.action != "narrow":
                         # report_engine reads last_fetch_retries to decide the
@@ -919,7 +1153,9 @@ class APIClient:
                 f"Lost the cache entry for {endpoint} to another run; "
                 "fetching it again without the cache"
             )
-            return self._fetch_all_no_cache(query, max_retries, show_progress)
+            return self._fetch_all_no_cache(
+                query, max_retries, show_progress, floor_retries=floor_retries
+            )
         finally:
             # A no-op once finished; a cache failure here must not replace the
             # records this function is returning.
@@ -936,6 +1172,7 @@ class APIClient:
         *,
         strict: bool = False,
         check_cancel: Callable[[], None] | None = None,
+        floor_retries: int = _DB_TIMEOUT_FLOOR_RETRIES,
     ) -> list[dict]:
         """
         Fetch all paginated results from API without SQLite caching.
@@ -1041,6 +1278,7 @@ class APIClient:
                         retry_count=retry_count,
                         db_floor_retries=db_floor_retries,
                         max_retries=max_retries,
+                        floor_retries=floor_retries,
                     )
                     if plan.action != "narrow":
                         # report_engine reads last_fetch_retries to decide the
@@ -1117,6 +1355,9 @@ class APIClient:
 
                 if not page:
                     null_rows += page_nulls
+                    if page_nulls:
+                        # Rows past the count, all null: not the end of the list.
+                        max_consecutive_empty = 3
                     consecutive_empty_pages += 1
                     self.logger.debug(
                         f"Empty page at offset {offset} (consecutive empty: {consecutive_empty_pages})"
@@ -1158,6 +1399,11 @@ class APIClient:
                 offset += limit
 
                 pbar.update(len(page))
+                # The server's count is reached: one empty page confirms the
+                # end instead of three. Not a stop on its own — a count that
+                # under-reports would then truncate the fetch silently.
+                if totals and len(all_results) + null_rows >= totals[-1]:
+                    max_consecutive_empty = 1
 
                 if self.request_delay > 0:
                     wait(self.request_delay)
@@ -1175,6 +1421,160 @@ class APIClient:
             )
         self.logger.debug(f"Fetched {len(all_results)} records (no-cache mode)")
         return all_results
+
+    def _fetch_all_parallel(
+        self,
+        query: QueryConfig,
+        workers: int,
+        check_cancel: Callable[[], None] | None = None,
+        page_size: int = 500,
+    ) -> list[dict] | None:
+        """Strict fetch with pages requested ``workers`` at a time.
+
+        Findings requests carry a large fixed server cost (live, 2026-11-02:
+        5,680 rows took 15 s in one page, 18 s in 1000-row pages one after
+        another, 2.3 s in 500-row pages 12 at a time), so only concurrency
+        helps. Page 0 gives x-total-count; the rest, plus one page past the
+        count that must come back empty, are fetched concurrently. Returns
+        None — the caller falls back to the sequential strict paginator, with
+        its retry and narrowing rules — on a page that fails with an HTTP or
+        parse error (a Stop, or any other error, propagates), a page without the
+        count or with a different one, a page not holding exactly the rows the
+        count puts at its offset, or a repeated row (by id; by the whole row
+        when it has none). The first failing page stops the burst: pages not
+        yet sent are not sent, and one already in flight is left to finish
+        unused. A timeout, connection error, 429 or 5xx (other than a
+        DB-timeout 5xx) also sets ``_parallel_off``, so every later strict
+        fetch on this client goes page by page — after waiting out the longest
+        ``Retry-After`` the failed pages sent, if any.
+        """
+        # Set by the first page to fail (or once the caller is done), so a
+        # worker that picks up a queued page does not send it.
+        halt = threading.Event()
+        failures: list[BaseException] = []
+
+        def page(offset: int, total: int | None) -> tuple[list[dict], int]:
+            """One page, checked against the count; page 0 (``total`` None)
+            gives the count."""
+            if halt.is_set():
+                raise _PageAbandoned
+            try:
+                if check_cancel is not None:
+                    check_cancel()
+                q = query.model_copy(deep=True)
+                q.params.offset, q.params.limit = offset, page_size
+                counts: list[int] = []
+                try:
+                    rows = self._fetch_page_direct(q, totals=counts)
+                except httpx.HTTPStatusError as e:
+                    # Some endpoints end the list with a 404 past the last row.
+                    if not (
+                        e.response.status_code == 404
+                        and total is not None
+                        and offset >= total
+                    ):
+                        raise
+                    rows, counts = [], [total]
+                if total is None:
+                    if len(counts) != 1:
+                        raise _PageRejected("page 0 sent no x-total-count")
+                    total = counts[0]
+                # Every page must hold exactly the rows the count puts at its
+                # offset (the last one none) and report that same count: short
+                # pages that add up to the count could otherwise hide rows
+                # past the last page.
+                want = min(page_size, max(total - offset, 0))
+                if counts != [total] or len(rows) != want:
+                    raise _PageRejected(
+                        f"offset {offset}: {len(rows)} rows and count {counts}, "
+                        f"expected {want} rows and a count of {total}"
+                    )
+                return rows, total
+            except BaseException as exc:
+                failures.append(exc)
+                halt.set()
+                raise
+
+        try:
+            first, total = page(0, None)
+            # Up to the first offset at or past the count: that page confirms
+            # the end, so a count that under-reports cannot truncate the fetch.
+            offsets = range(page_size, total + page_size, page_size)
+            pool = ThreadPoolExecutor(max_workers=workers)
+            try:
+                futures = [pool.submit(page, o, total) for o in offsets]
+                pending = set(futures)
+                while pending and not failures:
+                    # Short waits, so a Stop is seen while pages are in flight.
+                    _, pending = wait_futures(
+                        pending, timeout=0.5, return_when=FIRST_EXCEPTION
+                    )
+                    if check_cancel is not None:
+                        check_cancel()
+            finally:
+                halt.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+            if not failures:
+                pages = [first] + [f.result()[0] for f in futures]
+        except _PAGE_FAILURES:  # page 0 failed; anything else propagates
+            pass
+        if failures:
+            # Every failure recorded so far, not just the first: a short page
+            # and a 429 can land together, and the 429 must still count.
+            self._parallel_failed(query, list(failures), check_cancel)
+            return None
+        rows = [r for p in pages for r in p]
+        kept = [r for r in rows if r]
+        unique = len({_row_key(r) for r in kept})
+        if unique != len(kept):
+            self.logger.debug(
+                f"Parallel fetch of {query.endpoint}: {unique} distinct rows of "
+                f"{len(kept)}; refetching in order"
+            )
+            return None
+        return kept
+
+    def _parallel_failed(
+        self,
+        query: QueryConfig,
+        failures: list[BaseException],
+        check_cancel: Callable[[], None] | None,
+    ) -> None:
+        """React to the pages of a parallel fetch that failed, before the
+        sequential fallback. A Stop (or any error that is not a page failure)
+        propagates. After a sign of overload on any page, fetch page by page
+        from here on, and first wait out the longest ``Retry-After`` those
+        pages sent — the fallback's first request would otherwise meet the
+        same limit."""
+        for exc in failures:
+            if not isinstance(exc, _PAGE_FAILURES):
+                raise exc
+        for exc in failures:
+            self.logger.debug(f"Parallel fetch of {query.endpoint} failed: {exc}")
+        overloads = [exc for exc in failures if _is_overload(exc)]
+        if not overloads:
+            return
+        self.logger.info(
+            f"Parallel fetch of {query.endpoint} failed ({overloads[0]}); "
+            "fetching page by page from here on"
+        )
+        self._parallel_off = True
+        requested = max(
+            (
+                wait
+                for exc in overloads
+                if isinstance(exc, httpx.HTTPStatusError)
+                and (wait := _requested_wait(exc.response.headers.get("Retry-After")))
+                is not None
+            ),
+            default=None,
+        )
+        if requested:
+            self.logger.warning(
+                f"Waiting {requested:.0f}s, as the server asked (Retry-After), "
+                f"before fetching {query.endpoint} again"
+            )
+            _cancellable_sleep(requested, check_cancel)
 
     def _fetch_page_direct(
         self, query: QueryConfig, totals: list[int] | None = None
@@ -1274,6 +1674,8 @@ class APIClient:
         progress_file: str | None = None,
         max_retries: int = 8,
         show_progress: bool = True,
+        *,
+        floor_retries: int = _DB_TIMEOUT_FLOOR_RETRIES,
     ) -> list[dict]:
         """
         Legacy fetch method using JSON progress files.
@@ -1490,6 +1892,7 @@ class APIClient:
                         retry_count=retry_count,
                         db_floor_retries=db_floor_retries,
                         max_retries=max_retries,
+                        floor_retries=floor_retries,
                     )
                     if plan.action != "narrow":
                         # See the SQLite paginator: a narrowing is not a

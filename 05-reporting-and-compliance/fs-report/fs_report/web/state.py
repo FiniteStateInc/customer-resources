@@ -75,6 +75,7 @@ DEFAULTS: dict[str, Any] = {
     "sbom_include_vex": True,
     "sbom_include_dependencies": True,
     "sbom_split": False,
+    "sbom_file_evidence": False,
     # Signing mode none|cosign|embedded (embedded is derived from it).
     "sbom_sign_mode": "none",
     # User-asserted completeness (supplier / data licence: no global default).

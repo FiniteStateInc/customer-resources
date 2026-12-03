@@ -34,6 +34,7 @@ from typing import Any
 
 import pandas as pd
 
+from fs_report.api_client import FINDINGS_FULL_FETCH_SORT, in_default_findings_order
 from fs_report.cra import evidence as cra_evidence
 from fs_report.cra import sections as cra_sections
 from fs_report.cra import snapshot, tiers, window
@@ -593,9 +594,12 @@ def _fetch_c_snapshot(
     Mirrors the pagination shape from _cve_updates._fetch_cve_updates.
     """
     url = f"{api_client.base_url}/public/v0/findings"
+    # Sorted by detection date: under the default risk sort a scoped filter
+    # can time out at any page size (CST-1007, CST-1011).
     params: dict[str, Any] = {
         "limit": 100,
         "offset": 0,
+        "sort": FINDINGS_FULL_FETCH_SORT,
     }
     folder_scope = _build_folder_scope_filter(config, folder_project_ids)
     pv_scope = _resolve_project_version_filter(api_client, config)
@@ -663,9 +667,12 @@ def _fetch_findings(
     Returns raw API records (not projected) so callers can build output rows.
     """
     url = f"{api_client.base_url}/public/v0/findings"
+    # Sorted by detection date: under the default risk sort a scoped filter
+    # can time out at any page size (CST-1007, CST-1011).
     params: dict[str, Any] = {
         "limit": 100,
         "offset": 0,
+        "sort": FINDINGS_FULL_FETCH_SORT,
     }
 
     folder_scope = _build_folder_scope_filter(config, folder_project_ids)
@@ -715,7 +722,7 @@ def _fetch_findings(
     logger.info(
         "_fetch_findings: collected %d rows (filter=%r)", len(results), rsql_filter
     )
-    return results
+    return in_default_findings_order(results)
 
 
 # ---------------------------------------------------------------------------
@@ -864,7 +871,10 @@ def cra_compliance_transform(
         )
         lookup_errors: list[str] = []
         raw_updates = _cve_updates._fetch_cve_updates(
-            api_client, cra_window_config, errors=lookup_errors
+            api_client,
+            cra_window_config,
+            errors=lookup_errors,
+            check_cancel=additional_data.get("check_cancel"),
         )
         if lookup_errors:
             # Same rule as _fetch_findings: a CRA report missing the window's

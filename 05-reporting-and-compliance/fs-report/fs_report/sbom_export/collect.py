@@ -6,9 +6,11 @@ import logging
 import re
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
+from fs_report.api_client import _cancellable_sleep
 from fs_report.coerce import coerce_license_value
 from fs_report.dependency_resolver import DependencyNode, DependencyResolver
 from fs_report.models import QueryConfig, QueryParams
@@ -33,6 +35,10 @@ from fs_report.sbom_export.model import (
     Vuln,
 )
 from fs_report.sbom_export.options import SbomOptions
+from fs_report.transforms.pandas.cve_component_evidence import (
+    evidence_workers,
+    fetch_evidence_record,
+)
 
 _DROPPED_PROPERTIES = {"finitestate:sbom:vulnerability_match_hints"}
 # uniqueTestTypes -> lifecycle (live, 2026-10-26). Binary scans describe the
@@ -44,6 +50,35 @@ _PRE_BUILD_TESTS = {"SOURCE_SCA", "SONARQUBE", "SONARQUBE_DETAILED"}
 _BUILD_TESTS = {"SBOM_IMPORT", "SPDX"}
 _CWE = re.compile(r"^CWE-(\d+)$")
 _MATURITY = {"poc": 1, "weaponized": 2}
+_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+# Concurrent list pages per fetch (see APIClient._fetch_all_parallel).
+_PARALLEL_PAGES = 8
+# Sources whose components were not matched in the scanned files, so the
+# match-evidence endpoint has nothing for them. Live, 2026-11-11: 0 of 1,194
+# such components across 89 versions had evidence — 1,144 came back empty and
+# 50 failed (a 502, retried, then a 404 on the fallback route), which counted
+# them as failed lookups. A component with any other source, or none, is
+# still looked up.
+_NO_EVIDENCE_SOURCES = frozenset({"sbom_import", "source_sca", "spdx", "user"})
+# Scans that upload no binary, so the version has no unpacked filesystem:
+# imported SBOMs and source scans.
+# Live, 2026-12-01, SBOM_IMPORT and SOURCE_SCA versions 404 on the tree ("No
+# firmware analysis available for this version"); SPDX and the SonarQube
+# types were not seen live and are listed by what they are. A version with
+# any other scan type, or none recorded, is still looked up: a wasted call
+# costs less than a dropped hash.
+_NO_TREE_TESTS = frozenset(
+    {"SBOM_IMPORT", "SPDX", "SOURCE_SCA", "SONARQUBE", "SONARQUBE_DETAILED"}
+)
+# Root types (parameters dropped) that name a directory, not the uploaded
+# file. None was seen live: unpacked directories there have no type at all.
+_DIRECTORY_TYPES = frozenset(
+    {"inode/directory", "directory", "application/x-directory"}
+)
+
+
+def _sha256(value: Any) -> str | None:
+    return value.lower() if isinstance(value, str) and _SHA256.match(value) else None
 
 
 def _lifecycle(tests: set[Any]) -> Lifecycle:
@@ -80,7 +115,11 @@ def _fetch_all(
     # triage detail) and raise on retry exhaustion or a short count: no
     # silent partial SBOM. A Stop lands between pages, not after the fetch.
     rows: list[dict[str, Any]] = api_client.fetch_all_with_resume(
-        query, show_progress=False, strict=True, check_cancel=check_cancel
+        query,
+        show_progress=False,
+        strict=True,
+        check_cancel=check_cancel,
+        parallel_pages=_PARALLEL_PAGES,
     )
     return rows
 
@@ -180,6 +219,119 @@ def _image_record(
     return hits[0] if len(hits) == 1 else None
 
 
+def _may_have_tree(version: dict[str, Any]) -> bool:
+    """False only when every scan the version records uploads no binary, so
+    it has no unpacked filesystem (the tree endpoint 404s). No record or no
+    recorded scan types means nothing to go by, so it is looked up."""
+    tests = {t.get("id") for t in (version or {}).get("uniqueTestTypes") or []}
+    return not tests or not tests <= _NO_TREE_TESTS
+
+
+def _image_hash(
+    api_client: Any, vid: str, logger: logging.Logger
+) -> list[tuple[str, str]]:
+    """SHA-256 of the uploaded file, from the root of the version's unpacked
+    filesystem. The tree is rooted at the uploaded file itself (live,
+    2026-12-01: raw .bin, encrypted .bin, multi-file .zip and .img.gz uploads
+    all matched the file's own SHA-256), so the hash is written only when the
+    root is a file: it has a type, and not a directory type (MIME parameters
+    ignored). Unpacked directories have no type."""
+    try:
+        root = _get_one(
+            api_client, f"/public/v0/projects/versions/{vid}/filesystem/tree"
+        )
+    except Exception as exc:  # 404 without a binary scan, 403 without access
+        logger.debug("No filesystem tree for %s: %s", vid, exc)
+        return []
+    h = _sha256(root.get("file_hash"))
+    if not h or root.get("file_path") != "/":
+        return []
+    mime = str(root.get("mime_type") or "").split(";")[0].strip().lower()
+    if not mime or mime in _DIRECTORY_TYPES:
+        logger.debug(
+            "Filesystem root of %s is not a file (type %r): no image hash", vid, mime
+        )
+        return []
+    return [("SHA-256", h)]
+
+
+def _evidence_files(response: Any) -> list[tuple[str, str | None]]:
+    """(path, SHA-256) per file the component was matched in, API order."""
+    record = response[0] if isinstance(response, list) and response else response
+    if not isinstance(record, dict):
+        return []
+    files: dict[str, str | None] = {}
+    for sub in (record.get("evidence") or {}).get("subcomponent") or []:
+        h = _sha256(sub.get("file_hash"))
+        for path in sub.get("file_paths") or []:
+            if isinstance(path, str) and files.get(path) is None:
+                files[path] = h
+    for path in record.get("related_file_paths") or []:
+        if isinstance(path, str):
+            files.setdefault(path, None)
+    return list(files.items())
+
+
+def _may_have_evidence(row: dict[str, Any]) -> bool:
+    """False when every source of the component is one that is never matched
+    in the scanned files (``_NO_EVIDENCE_SOURCES``)."""
+    sources: set[str] = set()
+    for key in ("source", "origin"):
+        raw = row.get(key)
+        items = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+        sources.update(str(s).lower() for s in items if s)
+    return not sources or not sources <= _NO_EVIDENCE_SOURCES
+
+
+def _add_evidence(
+    api_client: Any,
+    vid: str,
+    comps: list[tuple[Component, str]],
+    logger: logging.Logger,
+    check_cancel: Callable[[], None],
+) -> None:
+    def fetch(cid: str) -> Any:
+        # Outside the try: a Stop must end the fan-out, not count as a failed
+        # lookup. Every queued lookup checks first, so the pool drains at once.
+        check_cancel()
+        try:
+            return fetch_evidence_record(api_client, vid, cid)
+        except Exception as exc:
+            logger.warning("Evidence fetch failed for component %s: %s", cid, exc)
+            return None
+
+    cids = [cid for _, cid in comps]
+    if api_client.allows_parallel():
+        with ThreadPoolExecutor(max_workers=evidence_workers()) as pool:
+            records = list(pool.map(fetch, cids))
+    else:
+        # A raised --request-delay, or an overload seen by a parallel fetch:
+        # the list fetches already go page by page, and so do these.
+        delay = api_client.request_delay
+        logger.info(
+            "Match evidence for %d components in %s: one at a time, %.2gs apart",
+            len(cids),
+            vid,
+            delay,
+        )
+        records = []
+        for i, cid in enumerate(cids):
+            if i and delay > 0:
+                _cancellable_sleep(delay, check_cancel)
+            records.append(fetch(cid))
+    for (comp, _), record in zip(comps, records, strict=True):
+        comp.evidence_files = _evidence_files(record)
+    failed = records.count(None)
+    if failed:
+        logger.warning(
+            "Match evidence unavailable for %d of %d components in %s: "
+            "written without file locations",
+            failed,
+            len(comps),
+            vid,
+        )
+
+
 def _add_finding(
     vulns: dict[tuple, Vuln], f: dict[str, Any], comp_key: str | None
 ) -> None:
@@ -275,8 +427,11 @@ def collect(
     components: list[Component] = []
     vulns: dict[tuple, Vuln] = {}
     dropped: set[str] = set()
+    versions: dict[str, dict[str, Any]] = {}
     for vid in projects:
         check_cancel()
+        # Scan types: the lifecycle, and whether there is a filesystem tree.
+        version = versions[vid] = _get_one(api_client, f"/public/v0/versions/{vid}")
         emitted: dict[str, str] = {}
         rows = [
             c
@@ -299,10 +454,31 @@ def collect(
             if folded.version:  # upload date or version name; the root keeps vname
                 pnode.properties.append(("finitestate:image_version", folded.version))
             emitted[str(image["id"])] = vid
+        if not pnode.hashes:
+            if _may_have_tree(version):
+                pnode.hashes = _image_hash(api_client, vid, logger)
+            else:
+                logger.debug("No binary scan in %s: no filesystem tree lookup", vid)
+        evidence_comps: list[tuple[Component, str]] = []
         for c in rows:
             comp = _component(c, vid)
             components.append(comp)
             emitted[str(c["id"])] = comp.key
+            if _may_have_evidence(c):
+                evidence_comps.append((comp, str(c["id"])))
+        if opts.file_evidence:
+            skipped = len(rows) - len(evidence_comps)
+            if skipped:
+                logger.info(
+                    "Match evidence lookup skipped for %d of %d components in "
+                    "%s: their only sources are sbom_import, source_sca, spdx "
+                    "or user, which have no match evidence",
+                    skipped,
+                    len(rows),
+                    vid,
+                )
+            if evidence_comps:
+                _add_evidence(api_client, vid, evidence_comps, logger, check_cancel)
         if not opts.include_vex:
             continue
         for f in _fetch_all(
@@ -331,7 +507,7 @@ def collect(
         )
 
     for vid, pnode in projects.items():
-        version = _get_one(api_client, f"/public/v0/versions/{vid}")
+        version = versions[vid]
         if not version:
             logger.warning(
                 "Version %s not returned by /versions: lifecycle unknown, "

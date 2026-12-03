@@ -110,7 +110,15 @@ _SPECS: dict[str, _Spec] = {
         "url": ("url", "s", ""),
     },
     "Property": {"name": ("name", "s", ""), "value": ("value", "s", "")},
-    "Evidence": {"identity": ("identity", "M", "EvidenceIdentity")},
+    "Evidence": {
+        "identity": ("identity", "M", "EvidenceIdentity"),
+        "occurrences": ("occurrences", "M", "EvidenceOccurrences"),
+    },
+    "EvidenceOccurrences": {
+        "bom-ref": ("bom_ref", "s", ""),
+        "location": ("location", "s", ""),
+        "additionalContext": ("additionalContext", "s", ""),
+    },
     "EvidenceIdentity": {
         "field": ("field", "e", "EVIDENCE_FIELD_"),
         "concludedValue": ("concludedValue", "s", ""),

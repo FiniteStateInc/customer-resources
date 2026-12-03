@@ -1,5 +1,181 @@
 # Release Notes
 
+## Version 2.3.1 (December 2026)
+
+### SBOM Export: match-evidence files and the image hash
+
+```bash
+fs-report run --recipe "SBOM Export" --project "Router FW" --sbom-file-evidence
+```
+
+- **`--sbom-file-evidence`** (off by default; web UI: *Include match-evidence
+  files*) records the firmware files each component was matched in, with each
+  file's SHA-256 where the platform has one (a file without one is listed by
+  path only): CycloneDX `evidence.occurrences`
+  (JSON, XML, protobuf) or `finitestate:evidence_file` annotations (SPDX 2.3
+  and 3.0). A file's hash is never written as the component's own hash: a
+  library can be statically linked inside a larger binary. Paths are neither
+  collapsed nor capped (unlike CVE Component Evidence, which collapses paths
+  inside an archive to the archive), so each file keeps its own hash: on one
+  487-component OpenWrt image the export gained 2,503 file entries, 23 of them
+  with a SHA-256.
+- It costs one or two API calls per component, not counting retries (two when
+  the first route fails and a fallback route is tried), 5 components at a time
+  (`FS_REPORT_EVIDENCE_WORKERS`). With `--request-delay` above its 0.5 s
+  default, or once a parallel list fetch earlier in the run has met an
+  overload, lookups go one at a time with that delay between them; failed
+  evidence lookups do not themselves trigger this. Components whose only
+  sources are `sbom_import`, `source_sca`, `spdx` or `user` have no match
+  evidence and are skipped; in the document a skipped component looks the
+  same as one with no evidence (the run log gives the count). A failed lookup is logged with the component ID
+  and leaves that component without files.
+- **Image hash (always on, where available).** A project version whose image
+  record carries no hash, or that has no image record, now gets the uploaded
+  file's own SHA-256, which the platform records at the root of the unpacked
+  filesystem. It is written only when that root is a file, not a directory,
+  and was checked against the uploaded file for raw and encrypted `.bin`,
+  `.img.gz` and multi-file `.zip` uploads. That is one extra call for each
+  such version, dependency projects included. A version whose scans are all
+  SBOM imports or source scans has no unpacked filesystem: it costs no call
+  and gets no hash.
+
+### SBOM Export is 3–4× faster
+
+Component and findings pages are fetched in parallel (500-row pages, 8 at a
+time), CycloneDX JSON and
+SPDX 3 validation are much quicker, and the SPDX license index is built once
+per run instead of on every lookup. On two firmware images CycloneDX 1.6
+went from about 40–53 s to 10–12 s, and SPDX 3.0 from about 56–58 s to 16–17 s,
+with the same components and vulnerabilities. If a parallel fetch has a page
+fail or its counts don't add up, that fetch is redone page by page. If the
+failure looks like overload (a timeout, a dropped connection, a 429, or a 5xx
+other than a database timeout), fs-report first waits out a numeric
+`Retry-After` (up to 120 s) and then fetches page by page for the rest of the
+run. **With `--request-delay` above its 0.5 s default, fetching is page by page
+from the start**, so a raised delay gives up the parallel-fetch part of this
+speedup (validation and the license index stay faster).
+
+CycloneDX JSON (signed or not) and SPDX 2.3 JSON now open with their header
+fields
+(CycloneDX: `$schema`, `bomFormat`, `specVersion`, `serialNumber`, `version`;
+SPDX 2.3: `spdxVersion`, `dataLicense`, `SPDXID`, `name`, `documentNamespace`),
+so you can tell what a file is without scrolling. Only the key order changed,
+so tooling that compares these files byte for byte will see a difference.
+Protobuf, XML, RDF/XML, YAML, tag-value and SPDX 3.0 JSON-LD are unchanged.
+
+### License Report: a License Source column, and one license in every report
+
+The License Report gains a **License Source** column after **License**:
+`Concluded` (set by an analyst on the platform), `Declared` (as originally
+detected), or `Unspecified` (the platform's generic license field, which says
+neither); it is blank for a component with no license. A concluded license
+that matches the declared one is still
+`Concluded`. Summary rows list every source among the license's components.
+**The column is inserted after License in the HTML, CSV and XLSX outputs, so
+every later column moves one place right**: anything that reads them by column
+position has to re-map. Reading by header name is unaffected.
+
+Every report that names one license per component now chooses it the same way:
+concluded, then declared, then generic. That covers License Report, License
+Diff, Component List, Human Readable SBOM, Assessment Overview, Customer Brief,
+Executive Dashboard, CVE Component Evidence, Remediation Package and
+`fs-report list components` (Component List's separate Declared License and
+Concluded License columns still show each kind separately, now read from
+every field of that kind and formatted like the rest; its charts and KPIs use
+the shared choice, and so does Copyleft Status when the platform gives no
+copyleft family). Before, several read the declared license first,
+Executive Dashboard ignored concluded licenses, and CVE Component Evidence's
+`Licenses - names` missed some license fields, so the same component could
+show different licenses in different reports. **If an analyst has concluded a
+license, these reports now show it**, and license charts, counts and copyleft
+classifications may shift, as may which rows a License Report `--license`
+filter keeps. Executive Dashboard also counts a multi-license
+value toward each of its licenses, as Assessment Overview and Customer Brief
+already did; like them, it still counts a license name that itself contains a
+comma ("Apache License, Version 2.0") as two. Its copyleft KPIs classify each
+component by the most restrictive of its licenses, not by the whole
+multi-license value.
+
+License values are also formatted one way everywhere: entries carrying only an
+`spdxId` are recognised (also when matching each part of a compound license
+to its policy and URL, so a policy verdict or link can change even where the
+license itself does not), lists are de-duplicated and comma-joined (some reports
+used to print them as `['MIT', …]`), stringified empty values such as `nan` or
+`None` show blank, and the SPDX `NONE` keyword is kept (Human Readable SBOM
+used to blank it). SBOM Export still writes declared and concluded licenses
+separately, but uses the same formatter, so a literal `None`/`nan` license
+string is no longer exported as SPDX `NONE`.
+
+### Large CVE projects no longer crawl through the public NVD API
+
+On a project with more than 10,000 uncached CVEs, NVD enrichment sent every ID
+to the hosted NVD mirror in one request. The mirror refused it, and fs-report
+then fetched every CVE one at a time from the rate-limited public NVD API: about
+two hours on a large firmware. Now:
+
+- Mirror requests go in chunks of up to 10,000 IDs. Set
+  `FS_NVD_MIRROR_MAX_BATCH` to a whole number to send smaller chunks if large
+  requests time out (values below 1 count as 1; a non-number is ignored with a
+  warning; a value above the mirror's maximum costs one rejected request per
+  lookup batch before the chunk is re-split).
+- A chunk that fails transiently (5xx, 408, 429, a timeout or a cut-off reply)
+  is retried once after its `Retry-After`, at least 2 s (2 s when there is
+  none or it can't be read); a
+  `Retry-After` over 30 s sends the chunk straight to the public API instead.
+  A chunk the mirror says is too large is re-split. Only the IDs still missing
+  after that go to the public API.
+- CVE IDs are trimmed and upper-cased first, so ` cve-2024-1234 ` is looked
+  up as `CVE-2024-1234`. IDs that are still malformed (`CVE-2021-XXXX`) are
+  skipped with a warning instead of failing the whole request; non-CVE IDs
+  (such as `FS-…` findings) are never sent, but are counted in the closing
+  "CVEs could not be resolved" warning.
+- A failed chunk logs a warning naming the chunk, the status and the mirror's
+  error, and another when its IDs fall back to the public API.
+
+### CVE-change lookups survive database timeouts
+
+Version Comparison, Security Progress and CRA Compliance read external CVE
+changes from the platform in windows of up to 90 days. A window that timed out
+(a database timeout, or a 504 the platform doesn't identify) used to fail the
+lookup. It is now split, down to single days if
+needed, and the rest of the run continues at the narrowed size (growing back
+after windows at that size succeed), so later windows don't start over at
+full size; a probe to grow back can still time out on a slow server. Smaller
+windows mean more requests, and once a request in a ≤90-day slice has failed,
+that slice's later requests are paced at least 1 s apart, even with a
+smaller `--request-delay`. A one-day window that still times out
+fails the lookup. A 429 or a gateway timeout the platform identifies as its
+own is not split: it gets two
+same-page retries that honour `Retry-After`, and fails the lookup if the server
+asks for more than 120 s.
+
+### CVE Impact and folder runs: findings lookups no longer time out
+
+With no sort given, the platform orders findings by risk score, and a query
+narrowed to one CVE or one project version could then time out in its
+database at any page size: a CVE with a single finding timed out on a
+one-row page. CVE Impact was left with no reachability for that CVE (2.3.0
+says the lookup failed), and an Executive Summary over a folder stopped at a
+version the database could not serve even on its own.
+
+Every report that fetches findings in full now asks for them sorted by
+detection date, which the database served in about 2 seconds in those cases,
+and puts them back in the platform's default order (risk, highest first)
+before the report sees them, so reports come out as before. The exception is
+the block of findings whose risk reads 0: the API also reports a missing risk
+score as 0, so within that block the order is by finding ID. With
+`--cache-ttl`, findings cached by an earlier version are fetched again once.
+
+### Database timeouts split a version batch about 2 minutes sooner
+
+2.3.0 split a batch of project versions that the database timed out on, but
+only after narrowing the page (10,000 → 1,000 rows) and then two paced retries
+at the smallest page size: 90 seconds of waiting
+plus the time each retry took to time out, about 2 minutes on the 2.3.0
+regression run. A batch of several versions now skips those retries and splits
+as soon as its first page times out at the smallest size. A timeout past the
+first page, or on a single version, still gets the two retries.
+
 ## Version 2.3.0 (October 2026)
 
 ### New recipe: SBOM Export (CycloneDX / SPDX with VEX)

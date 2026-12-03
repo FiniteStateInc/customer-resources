@@ -297,6 +297,7 @@ _RUN_BOOL_KEYS: tuple[str, ...] = (
     "sbom_include_vex",
     "sbom_include_dependencies",
     "sbom_split",
+    "sbom_file_evidence",
     # Collected ONLY so validate_run_overrides can reject it loudly
     # (SbomOptions.validate(web=True)); _build_engine_config never threads it.
     "sbom_sign_keyless",
@@ -1512,6 +1513,7 @@ def sbom_options_from(effective: dict[str, Any]) -> Any:
         include_vex=_b("sbom_include_vex", True),
         include_dependencies=_b("sbom_include_dependencies", True),
         split=_b("sbom_split", False),
+        file_evidence=_b("sbom_file_evidence", False),
         author=_s("sbom_author"),
         sign_key=key if mode in ("cosign", "embedded") else None,
         sign_keyless=_b("sbom_sign_keyless", False),
@@ -2604,6 +2606,7 @@ _WORKFLOW_BOOL_KEYS: frozenset[str] = frozenset(
         "sbom_include_vex",
         "sbom_include_dependencies",
         "sbom_split",
+        "sbom_file_evidence",
     }
 )
 _WORKFLOW_INT_KEYS: frozenset[str] = frozenset({"top", "triage"})

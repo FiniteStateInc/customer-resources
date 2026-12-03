@@ -44,6 +44,8 @@ class SbomOptions:
     include_vex: bool = True
     include_dependencies: bool = True
     split: bool = False
+    # One match-evidence call per component: off by default.
+    file_evidence: bool = False
     author: str | None = None
     sign_key: str | None = None
     sign_keyless: bool = False

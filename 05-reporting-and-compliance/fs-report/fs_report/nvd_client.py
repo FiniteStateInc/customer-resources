@@ -52,11 +52,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +82,118 @@ _RATE_LIMIT_WITHOUT_KEY = 6.0  # seconds between requests (5 req / 30 s)
 _REQUEST_TIMEOUT = 30  # seconds
 _MAX_RETRIES = 3  # retry attempts on 429 rate-limit responses
 _RETRY_BACKOFF_BASE = 10.0  # base seconds for exponential backoff (10, 20, 40)
+
+# Hosted NVD mirror limits. The mirror rejects a request carrying more than
+# this many IDs with HTTP 400 ("Batch size N exceeds maximum of 10000"), so
+# uncached IDs are sent in chunks of at most this size.
+MIRROR_MAX_BATCH_SIZE = 10000
+_MIRROR_TIMEOUT = 60  # seconds per chunk (10000 IDs answer in ~4 s)
+# A chunk that fails transiently (5xx, 408, 429, timeout, dropped connection,
+# truncated body) is re-sent once before its IDs fall back to the rate-limited
+# direct NVD API, which costs ~6 s per ID without a key. The pause before that
+# re-send is this default, or the response's Retry-After when it asks for
+# longer, up to _MIRROR_RETRY_AFTER_MAX.
+_MIRROR_RETRY_BACKOFF = 2.0  # seconds
+# A Retry-After beyond this would stall the run, and a re-send any sooner
+# would be refused too, so such a chunk falls back at once.
+_MIRROR_RETRY_AFTER_MAX = 30.0  # seconds
+# The 400 the mirror sends for an oversized request names its real maximum.
+_MIRROR_MAX_RE = re.compile(r"exceeds maximum of (\d+)")
+
+# The mirror answers HTTP 400 "Invalid CVE ID format" for the WHOLE request
+# when any one ID fails this shape, so IDs are checked before they are sent.
+_CVE_ID_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.ASCII)
+
+
+def _normalize_cve_id(raw: object) -> str | None:
+    """Return *raw* trimmed and upper-cased if it is a well-formed CVE ID,
+    else ``None``. NVD IDs are case-insensitive, so ``cve-2024-1234`` is the
+    same CVE as ``CVE-2024-1234`` rather than a malformed one."""
+    if not isinstance(raw, str):
+        return None
+    cve_id = raw.strip().upper()
+    return cve_id if _CVE_ID_RE.fullmatch(cve_id) else None
+
+
+def _mirror_error_text(resp: Any, limit: int | None = 200) -> str:
+    """The mirror's own error message from a failed response, if any, cut to
+    *limit* characters (``None`` for all of it)."""
+    try:
+        body = resp.json()
+        if isinstance(body, dict) and body.get("error"):
+            return str(body["error"]).strip()[:limit]
+    except Exception:
+        pass
+    text = str(getattr(resp, "text", "") or "").strip()
+    return text[:limit]
+
+
+def _retry_after_seconds(resp: Any) -> float | None:
+    """Pause before re-sending a 429/5xx chunk, from its ``Retry-After``
+    (delta-seconds or HTTP-date form), never below _MIRROR_RETRY_BACKOFF.
+    A missing, unreadable or past value gives the default. ``None`` when the
+    mirror asks for longer than _MIRROR_RETRY_AFTER_MAX: the chunk then falls
+    back at once rather than re-sending into a refusal."""
+    try:
+        raw = resp.headers.get("Retry-After")
+    except Exception:
+        raw = None
+    asked: float | None = None
+    if isinstance(raw, str) and raw.strip():
+        value = raw.strip()
+        try:
+            asked = float(value)
+        except ValueError:
+            try:
+                when = parsedate_to_datetime(value)
+            except (TypeError, ValueError, IndexError):
+                when = None
+            if when is not None:
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=UTC)
+                asked = (when - datetime.now(UTC)).total_seconds()
+    if asked is None or asked != asked:  # absent, unreadable or NaN
+        return _MIRROR_RETRY_BACKOFF
+    if asked > _MIRROR_RETRY_AFTER_MAX:
+        return None
+    return max(asked, _MIRROR_RETRY_BACKOFF)
+
+
+@dataclass
+class _ChunkResult:
+    """What one mirror request returned and what to do with the rest.
+
+    ``undelivered`` IDs fall back to the direct NVD API unless ``max_batch``
+    is set (re-split at that size) or ``retry_after`` is set (a transient
+    failure: re-send once after that many seconds). ``retry_after`` is None
+    both for a permanent failure (e.g. 401) and for a transient one whose
+    Retry-After is too long to wait for; either way the IDs fall back now.
+    IDs an intact response omits are not listed: the mirror has no record.
+    """
+
+    records: dict[str, NVDCveRecord] = field(default_factory=dict)
+    undelivered: list[str] = field(default_factory=list)
+    retry_after: float | None = None
+    max_batch: int | None = None
+
+
+def _mirror_max_batch() -> int:
+    """Chunk size for mirror requests: ``FS_NVD_MIRROR_MAX_BATCH`` if set to
+    an integer (clamped to at least 1), else MIRROR_MAX_BATCH_SIZE."""
+    raw = os.environ.get("FS_NVD_MIRROR_MAX_BATCH", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            logger.warning(
+                f"Ignoring FS_NVD_MIRROR_MAX_BATCH={raw[:40]!r}: not an integer; "
+                f"using {MIRROR_MAX_BATCH_SIZE}"
+            )
+    return MIRROR_MAX_BATCH_SIZE
+
+
+def _chunks(ids: list[str], size: int) -> list[list[str]]:
+    return [ids[i : i + size] for i in range(0, len(ids), size)]
 
 
 @dataclass
@@ -445,6 +560,7 @@ class NVDClient:
 
         # Hosted NVD mirror service (default backend).
         # Set FS_NVD_SERVICE_URL to override, or "off" to disable.
+        # FS_NVD_MIRROR_MAX_BATCH sets the IDs per request (_mirror_max_batch).
         _DEFAULT_SERVICE_URL = "https://finite-state-mirror.vercel.app"
         _env_url = os.environ.get("FS_NVD_SERVICE_URL", "").strip()
         if _env_url.lower() == "off":
@@ -498,11 +614,19 @@ class NVDClient:
 
     def _fetch_batch_from_service(
         self, cve_ids: list[str]
-    ) -> dict[str, NVDCveRecord] | None:
+    ) -> tuple[dict[str, NVDCveRecord], list[str]] | None:
         """Fetch CVE records from the hosted NVD mirror service.
 
-        Returns dict of results, or None if the service is unavailable
-        (caller should fall back to direct NVD API).
+        Returns ``(records, failed_ids)``, or None if the service is not
+        configured (caller then uses the direct NVD API for everything).
+        IDs go out in chunks of at most MIRROR_MAX_BATCH_SIZE (or
+        ``FS_NVD_MIRROR_MAX_BATCH``). A chunk that fails transiently (5xx,
+        408, 429, timeout, dropped connection, unreadable lines or rows
+        without a usable CVE ID) is re-sent once; a 400 naming a smaller maximum re-splits it at that
+        size for the rest of the call. Only IDs still undelivered after that
+        go to ``failed_ids`` (for the caller's one-at-a-time direct-API
+        fallback), without discarding the chunks that succeeded. IDs that are
+        not well-formed CVE IDs are skipped and appear in neither.
 
         The mirror sends already-serialized NVDCveRecord rows, not raw NVD
         JSON, so _parse_cve_record never runs on this path: each field arrives
@@ -526,45 +650,158 @@ class NVDClient:
         if not self._service_url or not self._service_token:
             return None
 
-        # Filter to valid CVE IDs only — non-CVE finding IDs (e.g. FS-602-0005)
-        # will cause a 400 from the service's CVE ID validation.
-        valid_ids = [cid for cid in cve_ids if cid.startswith("CVE-")]
+        # One malformed ID makes the mirror reject the whole request, so only
+        # well-formed IDs are sent. get_batch has already dropped (and logged)
+        # invalid ones; this keeps a direct caller safe too.
+        valid_ids = list(
+            dict.fromkeys(  # dedupe, keep order
+                n for n in map(_normalize_cve_id, cve_ids) if n is not None
+            )
+        )
         if not valid_ids:
-            return {}
+            return {}, []
 
+        headers = {
+            "Authorization": f"Bearer {self._service_token}",
+            "Accept": "application/x-ndjson",
+        }
+        if self._domain:
+            headers["X-FS-Domain"] = self._domain
+
+        results: dict[str, NVDCveRecord] = {}
+        failed: list[str] = []
+        # Lowered for the rest of this call if the mirror names a smaller
+        # maximum; the module constant is left alone.
+        cap = _mirror_max_batch()
+        # (ids, retried?) — popped from the front; re-splits and retries are
+        # pushed back on the front so IDs still go out in order.
+        queue: deque[tuple[list[str], bool]] = deque(
+            (c, False) for c in _chunks(valid_ids, cap)
+        )
+        sent = 0
+        while queue:
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                from fs_report.report_engine import ReportCancelled
+
+                raise ReportCancelled("Report cancelled by user")
+            chunk, retried = queue.popleft()
+            if len(chunk) > cap:
+                queue.extendleft(reversed([(c, retried) for c in _chunks(chunk, cap)]))
+                continue
+            sent += 1
+            queued = sum(len(c) for c, _ in queue)
+            where = (
+                f"request {sent} ({len(chunk)} IDs{', retry' if retried else ''}; "
+                f"{queued} more queued)"
+            )
+            got = self._post_mirror_chunk(chunk, headers, where)
+            results.update(got.records)
+            undelivered = got.undelivered
+            if not undelivered:
+                continue
+            if got.max_batch is not None and got.max_batch < len(chunk):
+                logger.info(
+                    f"NVD service maximum is {got.max_batch} IDs per request; "
+                    f"re-sending {len(undelivered)} IDs in smaller requests"
+                )
+                cap = got.max_batch
+                # A size rejection is not a transient failure, so the smaller
+                # requests each keep their own one retry.
+                queue.extendleft(
+                    reversed([(c, False) for c in _chunks(undelivered, cap)])
+                )
+            elif got.retry_after is not None and not retried:
+                logger.info(
+                    f"NVD service: retrying {len(undelivered)} IDs from {where} "
+                    f"in {got.retry_after:g}s"
+                )
+                self._cancellable_sleep(got.retry_after)
+                queue.appendleft((undelivered, True))
+            else:
+                logger.warning(
+                    f"NVD service: falling back to NVD API for "
+                    f"{len(undelivered)} IDs from {where}"
+                )
+                failed.extend(undelivered)
+        return results, failed
+
+    def _post_mirror_chunk(
+        self, chunk: list[str], headers: dict[str, str], where: str
+    ) -> _ChunkResult:
+        """Send one chunk to the mirror; see _ChunkResult for the outcome."""
         try:
-            headers = {
-                "Authorization": f"Bearer {self._service_token}",
-                "Accept": "application/x-ndjson",
-            }
-            if self._domain:
-                headers["X-FS-Domain"] = self._domain
             resp = requests.post(
                 f"{self._service_url}/api/v1/cves",
-                json={"ids": valid_ids},
+                json={"ids": chunk},
                 headers=headers,
-                timeout=60,
+                timeout=_MIRROR_TIMEOUT,
             )
             if not resp.ok:
+                detail = _mirror_error_text(resp)
                 logger.warning(
-                    f"NVD service returned {resp.status_code}, "
-                    f"falling back to NVD API"
+                    f"NVD service returned {resp.status_code} for {where}"
+                    + (f": {detail}" if detail else "")
                 )
-                return None
+                if resp.status_code == 400:
+                    # Read the whole message: a maximum cut by the log limit
+                    # would read as a far smaller number.
+                    m = _MIRROR_MAX_RE.search(_mirror_error_text(resp, None))
+                    if m and int(m.group(1)) >= 1:
+                        return _ChunkResult(
+                            undelivered=list(chunk), max_batch=int(m.group(1))
+                        )
+                if resp.status_code >= 500 or resp.status_code in (408, 429):
+                    return _ChunkResult(
+                        undelivered=list(chunk),
+                        retry_after=_retry_after_seconds(resp),
+                    )
+                return _ChunkResult(undelivered=list(chunk))
+            body = resp.text
+        except requests.RequestException as e:
+            logger.warning(f"NVD service unavailable for {where} ({e})")
+            return _ChunkResult(
+                undelivered=list(chunk), retry_after=_MIRROR_RETRY_BACKOFF
+            )
+        except Exception as e:
+            logger.warning(f"NVD service request failed for {where} ({e})")
+            return _ChunkResult(undelivered=list(chunk))
 
-            results: dict[str, NVDCveRecord] = {}
-            for line in resp.text.strip().split("\n"):
-                if not line:
-                    continue
+        # Parse line by line: one bad line must not discard the records
+        # already read for this chunk.
+        records: dict[str, NVDCveRecord] = {}
+        bad_lines = 0
+        for line in body.strip().split("\n"):
+            if not line:
+                continue
+            try:
                 data = json.loads(line)
                 if "_meta" in data:
                     continue
                 record = NVDCveRecord._deserialize(data)
-                results[record.cve_id] = record
-            return results
-        except Exception as e:
-            logger.warning(f"NVD service unavailable ({e}), falling back to NVD API")
-            return None
+            except Exception:
+                bad_lines += 1
+                continue
+            key = _normalize_cve_id(record.cve_id)
+            if key is None:
+                # A record without a usable CVE ID can't be keyed (a blank one
+                # would cache under "") and means the response is damaged.
+                bad_lines += 1
+                continue
+            records[key] = record
+        if not bad_lines:
+            return _ChunkResult(records=records)
+        # A damaged response may have lost rows, so the IDs it did not
+        # deliver are retried, then fall back.
+        undelivered = [c for c in chunk if c not in records]
+        logger.warning(
+            f"NVD service sent {bad_lines} unreadable line(s) for {where}; "
+            f"{len(undelivered)} IDs undelivered"
+        )
+        return _ChunkResult(
+            records=records,
+            undelivered=undelivered,
+            retry_after=_MIRROR_RETRY_BACKOFF,
+        )
 
     def _cancellable_sleep(self, seconds: float) -> None:
         """Sleep in short intervals, checking for cancellation."""
@@ -716,21 +953,27 @@ class NVDClient:
         Returns:
             NVDCveRecord or None if the CVE cannot be resolved.
         """
+        # Same key as get_batch, so an ID it warmed is a cache hit here, and
+        # an invalid ID costs no API call.
+        key = _normalize_cve_id(cve_id)
+        if key is None:
+            return None
+
         # 1. In-memory cache
-        if cve_id in self._mem_cache:
-            return self._mem_cache[cve_id]
+        if key in self._mem_cache:
+            return self._mem_cache[key]
 
         # 2. SQLite cache
-        cached = self._get_from_sqlite(cve_id)
+        cached = self._get_from_sqlite(key)
         if cached:
-            self._mem_cache[cve_id] = cached
+            self._mem_cache[key] = cached
             return cached
 
         # 3. Live API
-        record = self._fetch_from_api(cve_id)
+        record = self._fetch_from_api(key)
         if record:
-            self._mem_cache[cve_id] = record
-            self._save_to_sqlite(cve_id, record)
+            self._mem_cache[key] = record
+            self._save_to_sqlite(key, record)
         return record
 
     def get_batch(
@@ -749,45 +992,69 @@ class NVDClient:
             Dict mapping CVE ID → NVDCveRecord (missing CVEs omitted).
         """
         results: dict[str, NVDCveRecord] = {}
-        to_fetch: list[str] = []
+        # Uncached lookup key (the normalized CVE ID) →
+        # the caller's original spellings, so results stay keyed the way the
+        # caller asked for them.
+        pending: dict[str, list[str]] = {}
 
-        # Resolve from caches first
+        # Validate up front, whichever backend serves the rest: an ID that is
+        # not a CVE ID (padding aside) can't be resolved by the mirror (which
+        # rejects the whole request over it) or by the direct NVD API (which
+        # would spend a rate-limited call on it). It is reported missing.
+        malformed: list[str] = []
         for cve_id in cve_ids:
-            if cve_id in self._mem_cache:
-                results[cve_id] = self._mem_cache[cve_id]
+            key = _normalize_cve_id(cve_id)
+            if key is None:
+                if isinstance(cve_id, str) and cve_id.strip().upper().startswith(
+                    "CVE-"
+                ):
+                    malformed.append(cve_id)
+                else:
+                    logger.debug(f"NVD: skipping non-CVE ID {cve_id!r}")
+                continue
+            if key in self._mem_cache:
+                results[cve_id] = self._mem_cache[key]
             else:
-                cached = self._get_from_sqlite(cve_id)
+                cached = self._get_from_sqlite(key)
                 if cached:
-                    self._mem_cache[cve_id] = cached
+                    self._mem_cache[key] = cached
                     results[cve_id] = cached
                 else:
-                    to_fetch.append(cve_id)
+                    pending.setdefault(key, []).append(cve_id)
+        if malformed:
+            shown = ", ".join(repr(m) for m in malformed[:10])
+            logger.warning(
+                f"NVD: skipping {len(malformed)} malformed CVE ID(s): "
+                f"{shown}" + (" ..." if len(malformed) > 10 else "")
+            )
 
-        if not to_fetch:
+        if not pending:
+            self.last_batch_missing = [
+                cve_id for cve_id in cve_ids if cve_id not in results
+            ]
             return results
 
-        # Try hosted service first (all uncached IDs in one batch)
-        if self._service_url:
-            service_results = self._fetch_batch_from_service(to_fetch)
-            if service_results is not None:
-                for cve_id, record in service_results.items():
-                    self._mem_cache[cve_id] = record
-                    self._save_to_sqlite(cve_id, record)
-                    results[cve_id] = record
-                # Track missing
-                self.last_batch_missing = [
-                    cve_id for cve_id in cve_ids if cve_id not in results
-                ]
-                if self.last_batch_missing:
-                    preview = self.last_batch_missing[:10]
-                    logger.warning(
-                        f"NVD: {len(self.last_batch_missing)}/{len(cve_ids)} CVEs could "
-                        f"not be resolved: {', '.join(preview)}"
-                        + (" ..." if len(self.last_batch_missing) > 10 else "")
-                    )
-                return results
+        def _store(key: str, record: NVDCveRecord) -> None:
+            self._mem_cache[key] = record
+            self._save_to_sqlite(key, record)
+            for original in pending.get(key, ()):
+                results[original] = record
 
-        logger.info(f"NVD: {len(results)} cached, {len(to_fetch)} to fetch from API")
+        to_fetch: list[str] = list(pending)
+
+        # Try the hosted mirror first (chunked; only failed chunks fall back)
+        if self._service_url:
+            service = self._fetch_batch_from_service(to_fetch)
+            if service is not None:
+                service_records, to_fetch = service
+                for cve_id, record in service_records.items():
+                    _store(cve_id, record)
+
+        if to_fetch:
+            logger.info(
+                f"NVD: {len(results)} resolved, {len(to_fetch)} to fetch "
+                f"one at a time from the NVD API"
+            )
 
         iterator: Any = to_fetch
         if progress:
@@ -809,9 +1076,7 @@ class NVDClient:
                 raise ReportCancelled("Report cancelled by user")
             api_record = self._fetch_from_api(cve_id)
             if api_record:
-                self._mem_cache[cve_id] = api_record
-                self._save_to_sqlite(cve_id, api_record)
-                results[cve_id] = api_record
+                _store(cve_id, api_record)
 
         # Track CVEs that could not be resolved
         self.last_batch_missing = [

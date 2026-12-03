@@ -125,6 +125,7 @@ _BOOL_KEYS: tuple[str, ...] = (
     "sbom_include_vex",
     "sbom_include_dependencies",
     "sbom_split",
+    "sbom_file_evidence",
 )
 # Keys with NO DEFAULTS entry. They can still carry a live global set via
 # config.yaml (they round-trip through ``state._data``), so they ARE diffed

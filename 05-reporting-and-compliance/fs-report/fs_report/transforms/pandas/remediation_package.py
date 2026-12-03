@@ -41,6 +41,7 @@ import pandas as pd
 
 # Pure cache-scope helpers (real functions even when tests mock the client).
 from fs_report.llm_client import build_tenant_scope, normalize_project_ref
+from fs_report.transforms.pandas._license_fields import extract_license_and_source
 
 logger = logging.getLogger(__name__)
 
@@ -2041,7 +2042,7 @@ def _build_component_detail_block(comp_detail: dict) -> str:
     if supplier:
         lines.append(f"Supplier: {supplier}")
 
-    licenses = comp_detail.get("declaredLicenses") or comp_detail.get("licenses", "")
+    licenses = extract_license_and_source(comp_detail)[0]
     if licenses:
         lines.append(f"License: {licenses}")
 

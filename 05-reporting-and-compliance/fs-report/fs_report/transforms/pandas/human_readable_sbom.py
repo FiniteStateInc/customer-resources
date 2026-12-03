@@ -13,10 +13,12 @@ Three things this module deliberately does NOT do:
    There is no top-N, no ranking, no cap.
 2. **It does not chart.** The table is the deliverable. Charts on a 795-row
    inventory are decoration that pushes the actual content below the fold.
-3. **It does not reimplement license resolution.** That lives in
-   ``component_list`` and is imported, so an SBOM row and a Component List row
-   resolve the same license from the same precedence chain. Copying it is how
-   the two reports would start disagreeing about a component's license.
+3. **It does not reimplement license precedence.** That lives in
+   ``_license_fields`` and is imported (as License Report, License Diff and
+   Component List do), so an SBOM row reads the same license field as those
+   reports, formatted by the same shared ``coerce_license_value``. Copying
+   either is how the reports would start disagreeing about a component's
+   license.
 
 ``severityCounts`` is the source for the per-severity columns. The API omits
 zero counts, so a missing key means 0 — NOT missing data. It also carries NONE
@@ -37,11 +39,11 @@ from urllib.parse import unquote
 
 import pandas as pd
 
-# Imported, not reimplemented — see the module docstring. These are the same
-# helpers Component List uses, so both reports resolve a component's license and
-# license identically.
+# Imported, not reimplemented — see the module docstring. License precedence is
+# shared with License Report, License Diff and Component List; flattening and
+# source labels are Component List's own helpers.
+from fs_report.transforms.pandas._license_fields import resolve_license_frame
 from fs_report.transforms.pandas.component_list import (
-    _best_license_details,
     _map_source_labels,
     flatten_component_data,
 )
@@ -341,72 +343,6 @@ def _date_only(value: Any) -> str:
     return text.split("T")[0]
 
 
-def _license_text(rec: pd.Series) -> str:
-    """Effective license for a component row.
-
-    Precedence mirrors Component List: concluded (user-set) beats declared
-    (auto-detected), and the flat legacy ``licenses`` field is last but is the
-    ONLY place some components carry a license at all.
-
-    Two shapes the plain string path got wrong:
-
-    * a LIST value (``["MIT", "Apache-2.0"]``) rendered as a Python repr —
-      ``"['MIT', 'Apache-2.0']"`` — in an SBOM's license column;
-    * a component whose license lives only in ``*LicenseDetails`` rendered
-      BLANK, which for a compliance artifact reads as "unlicensed" rather than
-      "look in the structured field". Component List enriches from those arrays
-      for exactly this reason, so the same fallback applies here.
-    """
-    for field in ("concludedLicenses", "declaredLicenses", "licenses"):
-        value = rec.get(field)
-        if isinstance(value, (list, tuple, set)):
-            # A dict element is read through the same key precedence as the
-            # detail arrays below rather than str()'d — `str({"spdx": "MIT"})`
-            # would put a Python repr in a compliance artifact's license column,
-            # which is the exact failure the list branch exists to prevent.
-            parts: list[str] = []
-            for item in value:
-                text = (
-                    _first_dict_value(item, "spdx", "spdxId", "spdxid", "license")
-                    if isinstance(item, dict)
-                    else str(item or "").strip()
-                )
-                if text and text.lower() not in ("nan", "none"):
-                    parts.append(text)
-            if parts:
-                return ", ".join(dict.fromkeys(parts))
-            continue
-        text = str(value or "").strip()
-        if text and text.lower() not in ("nan", "none"):
-            return text
-
-    # Structured fallback: concluded/declared/legacy detail arrays.
-    details = _best_license_details(rec)
-    if isinstance(details, list):
-        names: list[str] = []
-        for detail in details:
-            if not isinstance(detail, dict):
-                continue
-            # `spdx` is the API's actual key (LicenseDetail.spdx) and is what
-            # Component List reads. `license` is the FULL DISPLAY NAME ("GNU
-            # General Public License v2.0"), so it is a last resort — preferring
-            # it would put prose in a column that should carry SPDX ids.
-            name = _first_dict_value(detail, "spdx", "spdxId", "spdxid", "license")
-            if name and name not in names:
-                names.append(name)
-        if names:
-            return ", ".join(names)
-    return ""
-
-
-def _first_dict_value(detail: dict, *keys: str) -> str:
-    for key in keys:
-        text = str(detail.get(key) or "").strip()
-        if text and text.lower() not in ("nan", "none"):
-            return text
-    return ""
-
-
 def _distinct_version_ids(df: pd.DataFrame) -> list[str]:
     """Distinct non-blank ``projectVersion.id`` values present in the frame.
 
@@ -547,7 +483,13 @@ def human_readable_sbom_transform(
             "domain": str(getattr(config, "domain", "") or ""),
         }
 
-    df = flatten_component_data(df.copy())
+    df = df.copy()
+    # Resolve each license from the API's own fields BEFORE flattening: flatten
+    # fills a missing `declaredLicenses` column from the generic
+    # `licenseDetails`, which would pass a generic license off as a declared one
+    # and break the precedence shared with License Report.
+    df["_sbom_license"], _ = resolve_license_frame(df)
+    df = flatten_component_data(df)
     if include_source:
         df = _map_source_labels(df)
 
@@ -617,7 +559,7 @@ def human_readable_sbom_transform(
             "version": version,
             "component_type": _pretty_type(rec.get("type")),
             "supplier": _first_nonempty(rec, "supplier"),
-            "licenses": _license_text(rec),
+            "licenses": str(rec.get("_sbom_license") or ""),
             "release_date": _date_only(rec.get("releaseDate")),
             "source": _first_nonempty(rec, "source_label"),
             "status": _first_nonempty(rec, "status"),

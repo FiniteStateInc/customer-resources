@@ -16,6 +16,7 @@ from fs_report.sbom_export.mapping import (
     VULNCHECK_KEV,
     cvss_method,
     decimal_str,
+    evidence_properties,
     kev_url,
     openvex_status,
     spdx_id,
@@ -313,7 +314,7 @@ def _component(g: _Graph, c: Component) -> str:
     )
     g.rel(iri, "hasDeclaredLicense", g.license(c.declared_licenses))
     g.rel(iri, "hasConcludedLicense", g.license(c.concluded_licenses))
-    _annotate(g, c.key, iri, c.properties)
+    _annotate(g, c.key, iri, c.properties + evidence_properties(c))
     return iri
 
 

@@ -73,6 +73,16 @@
     </label>
   </div>
   <small class="form-hint">One document per project version, each linking its dependencies. Off by default.</small>
+  <div class="form-group form-row">
+    <label for="{{ pfx }}-sbom-file-evidence">Include match-evidence files</label>
+    <label class="toggle">
+      <input type="checkbox" id="{{ pfx }}-sbom-file-evidence" name="sbom_file_evidence"
+             {% if sx.get('sbom_file_evidence') | coerce_bool %}checked{% endif %}
+             {% if _ov %}data-override="{{ '1' if is_ov('sbom_file_evidence') else '0' }}"{% endif %}>
+      <span class="toggle-slider"></span>
+    </label>
+  </div>
+  <small class="form-hint">Each component's firmware file paths, with SHA-256 hashes where the platform reports them. One or two extra API calls per component, so slower on large projects.</small>
   <div class="form-group">
     <label for="{{ pfx }}-sbom-author">Author</label>
     <input type="text" id="{{ pfx }}-sbom-author" name="sbom_author"

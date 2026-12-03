@@ -249,8 +249,8 @@ fs-report run --verbose --period 1w
 2. **Use Specific Filters**: Reduce data transfer with project/version filters
 3. **Check Date Ranges**: Use appropriate time periods
 4. **Re-run With The Same `--cache-ttl`**: completed fetches are not fetched again
-5. **Tune throughput**: `--batch-size N` (project versions per batch, default 5, max 25) and `--request-delay S` (seconds between requests, default 0.5) trade speed against server load. Lower the delay / raise the batch size to go faster on a healthy server; raise the delay if you hit rate limits.
-6. **Skip NVD enrichment**: `--no-nvd` avoids per-CVE NVD lookups when you don't need enriched descriptions.
+5. **Tune throughput**: `--batch-size N` (project versions per batch, default 5, max 25) and `--request-delay S` (seconds between requests, default 0.5) trade speed against server load. Lower the delay / raise the batch size to go faster on a healthy server; raise the delay if you hit rate limits. A delay above the 0.5 default also turns off SBOM Export's parallel page fetches and its concurrent match-evidence lookups.
+6. **Skip NVD enrichment**: `--no-nvd` avoids per-CVE NVD lookups when you don't need enriched descriptions. To keep enrichment but send smaller requests to the NVD mirror, see `FS_NVD_MIRROR_MAX_BATCH` under Gateway Timeouts below.
 7. **VEX apply throughput**: VEX application (Autotriage / bulk apply) uses the platform's native bulk-set endpoint (`PUT /public/v0/findings/{projectVersionId}/status/set/bulk`) for integer-ID findings; `--vex-concurrency N` (1-5, default 5) meters parallel VEX-apply work units — concurrent bulk batches plus single-PUT fallbacks for UUID/non-integer IDs — not per-finding requests. The CLI VEX summary reports throughput as items/s. `--batch-size` and `--request-delay` are fetch-side levers and do not affect VEX-apply throughput.
 
 ### Gateway Timeouts (HTTP 504)
@@ -273,10 +273,14 @@ default 5; Executive Dashboard's default summary mode fetches components in
 batches of 25 versions (15 when it fetches more than 200) that `--batch-size` does not change, and
 splits those the same way, though its `--detailed` mode does not),
 fs-report then splits the batch in half and fetches each half, down to a
-single version, instead of stopping. A run that has to split is slower, since
-each failed split pays the timeout again, but one heavy version no longer
-fails the whole report. A version that times out on its own still stops the
-run; the error names its version id and ends with the server's response,
+single version, instead of stopping. When a batch of several versions times
+out on its first page, it skips the two paced retries at 1,000 rows and splits
+at once: fewer versions per request is what helps, and the 90 seconds of
+waiting only delayed it. A timeout past the first page still gets the
+retries, since a split would fetch the earlier pages again. A run that has to split
+is still slower, since each failed split pays at least one timed-out request,
+but one heavy version no longer fails the whole report. A version that times out on its own gets the two paced retries and
+then stops the run; the error names its version id and ends with the server's response,
 `requestId` included. On the findings/components batches, versions fetched
 before it are cached per version, so a re-run with `--cache-ttl` set reuses
 them; Executive Dashboard's component batches do not keep them.
@@ -284,6 +288,8 @@ them; Executive Dashboard's component batches do not keep them.
 If a run still stops on this error, narrow the scope yourself — a single
 `--version` instead of `--all-versions`, a `--project` or `--folder`, or
 `--finding-types cve` — and report the `requestId` from that error to Finite State.
+
+NVD enrichment sends CVE IDs to the hosted NVD mirror in chunks of up to 10,000. If large mirror requests time out, set `FS_NVD_MIRROR_MAX_BATCH` to a whole number to send smaller chunks (values below 1 count as 1; a non-number is ignored with a warning; a value above the mirror's 10,000 maximum costs one rejected request per lookup batch before the chunk is re-split); a chunk that still fails falls back to the public NVD API.
 
 ### Memory Issues
 

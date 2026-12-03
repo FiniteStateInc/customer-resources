@@ -449,7 +449,7 @@ fs-report run --recipe "SBOM Export" --project "Router FW"
 
 Every combination passed the official validators (CycloneDX CLI, pyspdxtools, SPDX tools-java) when it shipped. An invalid standard/encoding pair fails before any API call.
 
-**Scope:** `--project` is required and must match exactly one project; a name shared by several fails and lists each with its folder (narrow with `--folder`, or pass the ID). The project's current version is used unless `--version` pins one. Dependency projects are nested in by default; `--standalone` drops them, and `--sbom-split` writes one document per project version instead of one bundle.
+**Scope:** `--project` is required and must match exactly one project; a name shared by several fails and lists each with its folder (narrow with `--folder`, or pass the ID). The project's current version is used unless `--version` pins one. Dependency projects are nested in by default; `--standalone` drops them, and `--sbom-split` writes one document per project version instead of one bundle. Each project version (the root and any dependency project) takes its image SHA-256 from its folded image record when that has one; a version without one costs one filesystem-tree call and carries the uploaded file's own SHA-256, which the platform records at the root of the unpacked filesystem (checked against the uploaded file for raw and encrypted `.bin`, `.img.gz` and multi-file `.zip` uploads; written only when that root is a file, not a directory). A version whose scans are all SBOM imports or source scans has no unpacked filesystem: it gets no tree hash and costs no call. `--sbom-file-evidence` adds, per component, the firmware files it was matched in, with each file's SHA-256 where the platform reports one (one extra API call per component, two when a fallback route is tried; components that come only from an SBOM import, a source scan, SPDX or a user have no match evidence and are skipped, and the run log says how many). The lookups run five at a time (`FS_REPORT_EVIDENCE_WORKERS`), or one at a time, `--request-delay` apart, when `--request-delay` is raised above 0.5 s or the platform has shown signs of overload. A failed lookup is logged with the component's ID.
 
 **What it carries:**
 - **Components** with purl, CPE, licences (declared and concluded), supplier and hashes where the platform has them. A missing value is omitted (CycloneDX) or `NOASSERTION` (SPDX), never invented; package namespaces such as `generic` or `ipkg` are not treated as suppliers.
@@ -513,7 +513,7 @@ By default, no date filtering is applied — the report shows the full current i
 | **Source** | How discovered: Source SCA, Binary SCA, SBOM Import, etc. |
 | **Declared License** | Automatically detected license (SPDX) |
 | **Concluded License** | Human-reviewed/confirmed license (SPDX) |
-| **Copyleft Status** | Permissive, Weak Copyleft, or Strong Copyleft |
+| **Copyleft Status** | Permissive, Weak Copyleft, or Strong Copyleft — the platform's `copyleftFamily`, else classified from the component's effective license — the one the license distribution chart counts (the shared precedence: concluded, then declared, then generic) |
 | **Policy Status** | PERMITTED, WARNING, or VIOLATION per license policy |
 | **License URL** | Link to license text (when available) |
 | **Release Date** | Component release date (when available) |
@@ -593,8 +593,8 @@ fs-report run --recipe "License Report"
 
 | File | Shape | Purpose |
 |------|-------|---------|
-| `License Report.csv` | one row per license | Summary: License Expression, License, Policy Status, Attribution Required, URL, Risk Category, Component Count, Projects |
-| `License Report_Detail.csv` | one row per component | Detail: Folder, Project, Component, Version, Risk Category, License Expression, License, Policy Status, Attribution Required, URL |
+| `License Report.csv` | one row per license | Summary: License Expression, License, License Source, Policy Status, Attribution Required, URL, Risk Category, Component Count, Projects |
+| `License Report_Detail.csv` | one row per component | Detail: Folder, Project, Component, Version, Risk Category, License Expression, License, License Source, Policy Status, Attribution Required, URL |
 | `License Report.xlsx` | two sheets (`Summary`, `Detail`) | Same data as the two CSVs in one workbook |
 | `License Report.html` | both tables on one page | License Breakdown summary + scrollable Component Detail section |
 
@@ -602,6 +602,7 @@ The flat detail rows are bounded by component count, not per-license cardinality
 
 **Column notes:**
 - **License Expression** — the full compound string when the license is an SPDX `AND`/`OR` expression (blank only for an unlicensed component); mirrors **License** for a non-compound row.
+- **License Source** — where the License came from: `Concluded` (set by an analyst on the platform; it wins over the detected license), `Declared` (as originally detected from the package), or `Unspecified` (the platform's generic license field, which doesn't say which); blank for an unlicensed component. A summary row lists every source among that license's components, e.g. `Concluded, Declared`. Concluded fields are read before declared ones, and declared before the generic ones (each kind's string field before its details array) — the same order Policy Status and URL use, shared with every report that names one license per component (License Diff, Component List, Human Readable SBOM, Assessment Overview, Customer Brief, Executive Dashboard, CVE Component Evidence, the Remediation Package's component detail and `fs-report list components`).
 - **Policy Status** (Permitted / Warning / Violation / None) — the platform's resolved per-component policy, falling back to the tenant policy map only when the component carries no per-component policy.
 - **Attribution Required** — `TRUE`/`FALSE`/blank; `FALSE` only when every governing license is in the no-attribution set (`0BSD`, `MIT-0`, `CC0`, `CC0-1.0`, `Unlicense`).
 - **URL** — the platform's own license reference link when present, else a synthesized `https://spdx.org/licenses/<id>.html` (covers every SPDX id); blank only for free-text names or unresolved compound expressions.

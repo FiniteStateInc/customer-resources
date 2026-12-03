@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import tempfile
@@ -12,7 +13,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from license_expression import get_spdx_licensing  # type: ignore[import-untyped]
 from packageurl import PackageURL
 from spdx_tools.spdx.model import (
     Actor,
@@ -40,11 +40,13 @@ from spdx_tools.spdx.writer.write_anything import write_file
 from fs_report import __version__
 from fs_report.sbom_export.mapping import (
     LICENSEREF,
+    evidence_properties,
     exploit_facts,
     is_spdx_expression,
     kev_url,
     openvex_status,
     spdx_id,
+    spdx_licensing,
 )
 from fs_report.sbom_export.model import Component, ProjectNode, SbomDoc, Supplier
 
@@ -155,7 +157,7 @@ class SpdxLicenses:
                 parts.append(t if len(terms) == 1 else f"({t})")
             else:
                 parts.append(self._declare(t))
-        return get_spdx_licensing().parse(" AND ".join(parts))
+        return spdx_licensing().parse(" AND ".join(parts))
 
 
 def _project_package(
@@ -347,7 +349,8 @@ def build_spdx2(doc: SbomDoc) -> Document:
             Relationship(_project_id(c.project_key), RelationshipType.CONTAINS, pid)
         )
         annotations += [
-            note(pid, AnnotationType.OTHER, f"{n}={val}") for n, val in c.properties
+            note(pid, AnnotationType.OTHER, f"{n}={val}")
+            for n, val in c.properties + evidence_properties(c)
         ]
 
     return Document(
@@ -367,7 +370,13 @@ def encode_spdx2(document: Document, encoding: Encoding) -> bytes:
         # spdx-tools writes in text mode, so Windows gets CRLF; normalise so
         # every platform emits identical bytes and the anchored fixups match.
         data = path.read_bytes().replace(b"\r\n", b"\n")
-        return _spec_spelling(data, encoding)
+    data = _spec_spelling(data, encoding)
+    if encoding == "json":
+        # spdx-tools buries spdxVersion mid-document; put the identity fields first.
+        d = json.loads(data)
+        head = ("spdxVersion", "dataLicense", "SPDXID", "name", "documentNamespace")
+        data = json.dumps({k: d[k] for k in head if k in d} | d, indent=4).encode()
+    return data
 
 
 # spdx-tools 0.8.5 writes enum *names* (OPERATING_SYSTEM, PACKAGE_MANAGER) where

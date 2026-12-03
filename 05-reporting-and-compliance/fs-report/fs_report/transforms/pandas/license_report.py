@@ -15,7 +15,11 @@ from typing import Any
 
 import pandas as pd
 
-from fs_report.coerce import coerce_license_value
+from fs_report.coerce import license_entry_text
+from fs_report.transforms.pandas._license_fields import (
+    LICENSE_SOURCE_ORDER,
+    extract_license_and_source,
+)
 from fs_report.transforms.pandas.component_list import COPYLEFT_LOOKUP
 
 logger = logging.getLogger(__name__)
@@ -368,10 +372,12 @@ def _build_license_detail_map(comp: dict[str, Any]) -> dict[str, dict[str, str]]
         for ld in details:
             if not isinstance(ld, dict):
                 continue
-            spdx = ld.get("spdx") or ld.get("license") or ld.get("name")
-            if not (isinstance(spdx, str) and spdx.strip()):
+            # Keyed the way the License column reads an entry, so the
+            # sub-license tokens it shows find their own detail.
+            spdx = license_entry_text(ld)
+            if not spdx:
                 continue
-            key = spdx.strip().lower()
+            key = spdx.lower()
             if key in out:
                 continue
             out[key] = {
@@ -571,35 +577,24 @@ def _extract_copyleft_family(comp: dict[str, Any]) -> str:
     return ""
 
 
-def _extract_license_string(comp: dict[str, Any]) -> str:
-    """Pull the best available license string from a component record.
+def _extract_license_and_source(comp: dict[str, Any]) -> tuple[str, str]:
+    """License and its source (Concluded / Declared / Unspecified / "").
 
-    Precedence mirrors fs_report.transforms.pandas.component_list (and
-    customer_brief): user-curated `concludedLicenses` wins over auto-detected
-    `declaredLicenses`, with `licenses` (legacy) and the structured
-    `*LicenseDetails` arrays as fallbacks. The field-precedence rationale
-    is documented in `sqlite_cache.py` ("User-specified licenses (takes
-    precedence)") and `component_list.py::_best_license_details`.
+    Shared with License Diff, Component List and the Human Readable SBOM —
+    see `_license_fields` for the precedence.
     """
-    for field in ("concludedLicenses", "declaredLicenses", "licenses"):
-        s = coerce_license_value(comp.get(field))
-        if s:
-            return s
-    # Singular variants kept for backward compat with older fixtures.
-    for field in ("declaredLicense", "license"):
-        s = coerce_license_value(comp.get(field))
-        if s:
-            return s
-    # Structured-array fallback — concluded > declared > generic.
-    for field in (
-        "concludedLicenseDetails",
-        "declaredLicenseDetails",
-        "licenseDetails",
-    ):
-        s = coerce_license_value(comp.get(field))
-        if s:
-            return s
-    return ""
+    return extract_license_and_source(comp)
+
+
+def _extract_license_string(comp: dict[str, Any]) -> str:
+    """The best available license string (see `_extract_license_and_source`)."""
+    return _extract_license_and_source(comp)[0]
+
+
+def _join_license_sources(sources: Any) -> str:
+    """Distinct sources in the fixed order Concluded, Declared, Unspecified."""
+    seen = set(sources)
+    return ", ".join(s for s in LICENSE_SOURCE_ORDER if s in seen)
 
 
 def _flatten_component(
@@ -622,7 +617,7 @@ def _flatten_component(
       governing sub-licenses.
     """
     policies = policies or {}
-    license_name = _extract_license_string(comp)
+    license_name, license_source = _extract_license_and_source(comp)
     # Compound only when a real SPDX operator joins SPDX-id-shaped operands —
     # free-text prose with a lowercase English "or"/"and" stays a single
     # verbatim license instead of being split into fake sub-licenses.
@@ -699,6 +694,9 @@ def _flatten_component(
         "license_expression": expression,
         # What the License column shows (see docstring).
         "license_display": license_display,
+        # Concluded / Declared / Unspecified ("" when unlicensed): which
+        # platform field the license came from.
+        "license_source": license_source,
         "risk_category": risk_category,
         "policy_status": policy_status,
         # "True" / "False" / "" — attribution obligation for the row.
@@ -845,6 +843,9 @@ def license_report_transform(
             license_expression=("license_expression", "first"),
             license_display=("license_display", "first"),
             attribution_required=("attribution_required", "first"),
+            # Components sharing a license can differ in where it came from, so
+            # list every source seen (e.g. "Concluded, Declared").
+            license_source=("license_source", _join_license_sources),
             projects=(
                 "project_name",
                 lambda x: ", ".join(sorted({str(v) for v in x if v})),
@@ -932,6 +933,7 @@ def license_report_transform(
         {
             "License Expression": license_groups["license_expression"],
             "License": license_groups["license_display"],
+            "License Source": license_groups["license_source"],
             "Policy Status": license_groups["license_name"]
             .map(_license_policy_by_name)
             .fillna(""),
@@ -1000,6 +1002,8 @@ def license_report_transform(
                 # the worst-case sub-license for OR).
                 "License Expression": df["license_expression"],
                 "License": df["license_display"],
+                # Concluded (analyst-set) / Declared (as detected) / Unspecified.
+                "License Source": df["license_source"],
                 "Policy Status": policy_col,
                 # Attribution Required immediately after Policy Status.
                 "Attribution Required": df["attribution_required"],

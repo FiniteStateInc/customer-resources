@@ -229,6 +229,7 @@ fs-report run --recipe "SBOM Export" --project "MyProject"                      
 fs-report run --recipe "SBOM Export" --project "MyProject" --sbom-standard spdx-2.3   # SPDX 2.3 JSON
 fs-report run --recipe "SBOM Export" --project "MyProject" --sbom-split               # one file per project version
 fs-report run --recipe "SBOM Export" --project "MyProject" --sign-key cosign.key      # plus a Sigstore bundle
+fs-report run --recipe "SBOM Export" --project "MyProject" --sbom-file-evidence       # plus match-evidence files where the platform has them
 ```
 
 See the [Report Guide](REPORT_GUIDE.md#sbom-export) for the encodings, VEX rules, metadata and signing options.

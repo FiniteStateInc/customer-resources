@@ -995,6 +995,17 @@ def _list_portfolio_versions(
     )
 
 
+def _component_license(item: dict[str, Any]) -> str:
+    """The component's license by the precedence every report shares."""
+    # Imported here: the transforms package is heavy and only this command
+    # needs it.
+    from fs_report.transforms.pandas._license_fields import (
+        extract_license_and_source,
+    )
+
+    return extract_license_and_source(item)[0]
+
+
 @list_app.command()
 def components(
     project: str = typer.Argument(
@@ -1137,19 +1148,11 @@ def components(
         # Parse component list
         component_list: list[dict[str, Any]] = []
         for item in raw_components:
-            license_name = (
-                item.get("declaredLicenses")
-                or item.get("declaredLicense")
-                or item.get("license")
-                or ""
-            )
-            if isinstance(license_name, float):
-                license_name = ""
             comp: dict[str, Any] = {
                 "name": item.get("name", item.get("component_name", "Unknown")),
                 "version": item.get("version", item.get("component_version", "")),
                 "purl": item.get("purl", ""),
-                "license": str(license_name).strip(),
+                "license": _component_license(item),
                 "findings": item.get("findings", 0) or 0,
             }
             component_list.append(comp)

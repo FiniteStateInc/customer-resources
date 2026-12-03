@@ -13,6 +13,14 @@ from license_expression import get_spdx_licensing  # type: ignore[import-untyped
 
 log = logging.getLogger(__name__)
 
+
+@lru_cache(maxsize=1)
+def spdx_licensing() -> Any:
+    """The SPDX licence index, built once: get_spdx_licensing() reloads it on
+    every call (~12 ms; 7 s of a 5,700-vulnerability SPDX 3 export)."""
+    return get_spdx_licensing()
+
+
 _STATES = {
     "not_affected",
     "false_positive",
@@ -156,7 +164,7 @@ _OPERATORS = {"AND", "OR", "WITH"}
 
 @lru_cache(maxsize=1)
 def _known_tokens() -> frozenset[str]:
-    known = get_spdx_licensing().known_symbols
+    known = spdx_licensing().known_symbols
     return frozenset(known) | {a for s in known.values() for a in s.aliases}
 
 
@@ -164,7 +172,7 @@ def is_spdx_expression(s: str | None) -> bool:
     if not s or not s.strip() or _LOWER_OP.search(s):
         return False
     try:
-        get_spdx_licensing().parse(s, strict=True)  # WITH takes an exception
+        spdx_licensing().parse(s, strict=True)  # WITH takes an exception
     except Exception:
         return False
     # Every token must be an operator, a well-formed LicenseRef, or a known
@@ -214,6 +222,14 @@ def kev_url(vuln_id: str) -> str | None:
 def decimal_str(x: float) -> str:
     """Fixed-point text at the source precision (0.00009, never 9e-05)."""
     return format(Decimal(str(x)), "f")
+
+
+def evidence_properties(c: Any) -> list[tuple[str, str]]:
+    """Match-evidence files as properties, for formats with no occurrence field."""
+    return [
+        ("finitestate:evidence_file", f"{path} sha256:{h}" if h else path)
+        for path, h in c.evidence_files
+    ]
 
 
 def exploit_facts(v: Any) -> list[tuple[str, str]]:

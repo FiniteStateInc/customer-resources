@@ -213,6 +213,7 @@
                     <tr>
                         <th>License Expression</th>
                         <th>License</th>
+                        <th>License Source</th>
                         <th>Policy Status</th>
                         <th>Attribution Required</th>
                         <th>URL</th>
@@ -235,6 +236,7 @@
                     <tr>
                         <td>{{ _expr }}</td>
                         <td>{% if _disp %}{% for ln in _disp.split('\n') %}{{ ln }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% else %}(No License){% endif %}</td>
+                        <td>{{ row.license_source if row.license_source is defined else '' }}</td>
                         {% set pol = row.license_policy %}
                         {% set pcls = 'violation' if pol == 'Violation' else 'warning' if pol == 'Warning' else 'permitted' if pol == 'Permitted' else 'none-policy' if pol == 'None' else '' %}
                         <td>{% if pol %}<span class="lr-policy-badge {{ pcls }}">{{ pol }}</span>{% endif %}</td>
@@ -258,7 +260,10 @@
             One row per component. Use this to find every project and component
             carrying a given license. Full data is also written to
             <code>License Report_Detail.csv</code> and the <strong>Detail</strong>
-            sheet of the XLSX file.
+            sheet of the XLSX file. <strong>License Source</strong> says where the
+            license came from: Concluded (set by an analyst on the platform),
+            Declared (as originally detected), or Unspecified (the platform's
+            generic license field, which doesn't say which).
         </p>
         <div class="body lr-detail-scroll">
             <table class="data-table">
@@ -271,6 +276,7 @@
                         <th>Risk Category</th>
                         <th>License Expression</th>
                         <th>License</th>
+                        <th>License Source</th>
                         <th>Policy Status</th>
                         <th>Attribution Required</th>
                         <th>URL</th>
@@ -289,6 +295,7 @@
                         <td><span class="lr-risk-badge {{ cls }}">{{ cat }}</span></td>
                         <td>{{ row['License Expression'] if row['License Expression'] is defined else '' }}</td>
                         <td>{% if _disp %}{% for ln in _disp.split('\n') %}{{ ln }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% else %}(No License){% endif %}</td>
+                        <td>{{ row['License Source'] if row['License Source'] is defined else '' }}</td>
                         {% set pol = row['Policy Status'] %}
                         {% set pcls = 'violation' if pol == 'Violation' else 'warning' if pol == 'Warning' else 'permitted' if pol == 'Permitted' else 'none-policy' if pol == 'None' else '' %}
                         <td>{% if pol %}<span class="lr-policy-badge {{ pcls }}">{{ pol }}</span>{% endif %}</td>

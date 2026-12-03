@@ -9,8 +9,14 @@ from typing import Any
 
 import pandas as pd
 
+from fs_report.coerce import coerce_license_value
 from fs_report.models import Config
 from fs_report.purl_utils import extract_group as _extract_group
+from fs_report.transforms.pandas._license_fields import (
+    SOURCE_CONCLUDED,
+    SOURCE_DECLARED,
+    resolve_license_frame,
+)
 
 _CSV_COLUMNS = [
     "Group",
@@ -153,8 +159,30 @@ def component_list_pandas_transform(
     else:
         df = pd.DataFrame(data)
 
+    # License fields resolved from the API's own fields BEFORE flattening
+    # (flatten fills a missing `declaredLicenses` column from the generic
+    # `licenseDetails`, which would pass a generic license off as a declared
+    # one). Same precedence as License Report — see `_license_fields`:
+    #   _effective_license  each component's one license; drives the license
+    #                       chart and the No License / unique-license KPIs
+    #   _concluded_license  the Concluded License cell (string or details)
+    #   _declared_license   the Declared License cell (string or details)
+    df["_effective_license"], _ = resolve_license_frame(df)
+    df["_concluded_license"], _ = resolve_license_frame(
+        df, kinds=frozenset({SOURCE_CONCLUDED})
+    )
+    df["_declared_license"], _ = resolve_license_frame(
+        df, kinds=frozenset({SOURCE_DECLARED})
+    )
+
     # Flatten nested data structures (project, version, branch, legacy license)
     df = flatten_component_data(df)
+    # A row with no declared field keeps flatten's back-filled value (from the
+    # generic `licenseDetails` when the frame has no `declaredLicenses` column),
+    # as the Declared License cell always has.
+    df["_declared_license"] = df["_declared_license"].mask(
+        df["_declared_license"] == "", df["declaredLicenses"]
+    )
 
     # Apply component filter if configured
     component_filter = getattr(config, "component_filter", None)
@@ -185,8 +213,8 @@ def component_list_pandas_transform(
         "version": "Version",
         "type": "Type",
         "supplier": "Supplier",
-        "declaredLicenses": "Declared License",
-        "concludedLicenses": "Concluded License",
+        "_declared_license": "Declared License",
+        "_concluded_license": "Concluded License",
         "folder_name": "Folder",
         "project.name": "Project Name",
         "projectVersion.version": "Project Version",
@@ -212,10 +240,13 @@ def component_list_pandas_transform(
         else:
             output_df[output_col] = None
 
+    output_df["_effective_license"] = df["_effective_license"].values
+
     # Sort by Project Name and then by Component name
     output_df = output_df.sort_values(
         ["Project Name", "Component"], ascending=[True, True]
     )
+    effective_license = output_df.pop("_effective_license")
 
     # Apply canonical column ordering
     csv_cols = [c for c in _CSV_COLUMNS if c in output_df.columns]
@@ -255,7 +286,7 @@ def component_list_pandas_transform(
         )
 
     # Build summary aggregations for charts (small DataFrames only)
-    summary = _build_summary(output_df)
+    summary = _build_summary(output_df, effective_license)
 
     return {"main": output_df, "component_summary": summary}
 
@@ -304,7 +335,7 @@ def _enrich_license_details(df: pd.DataFrame) -> pd.DataFrame:
                     if u:
                         url = u
 
-        # Copyleft fallback: try SPDX lookup from declared license string
+        # Copyleft fallback: SPDX lookup of the resolved license
         if not copyleft:
             copyleft = _copyleft_from_spdx(row)
 
@@ -338,34 +369,38 @@ def _best_license_details(row: pd.Series) -> list[Any] | None:
 
 def _copyleft_from_spdx(row: pd.Series) -> str | None:
     """
-    Derive copyleft classification from the SPDX license string using
-    the fallback lookup table.  Checks concluded first, then declared,
-    then the legacy 'licenses' field.
+    Derive copyleft classification from the component's license via the SPDX
+    fallback lookup table. The license is the one the shared precedence
+    resolves (``_effective_license``, set before flattening — see
+    ``_license_fields``), the same one the license distribution chart counts.
     """
-    for field in ("concludedLicenses", "declaredLicenses", "licenses"):
-        spdx_str = row.get(field)
-        if not spdx_str or not isinstance(spdx_str, str):
-            continue
-        # Handle compound expressions like "MIT OR Apache-2.0"
-        # Take the most restrictive copyleft across all parts
-        parts = [
-            p.strip()
-            for p in spdx_str.replace(" OR ", ",").replace(" AND ", ",").split(",")
-        ]
-        best_rank = -1
-        best_val = None
-        for part in parts:
-            cl = COPYLEFT_LOOKUP.get(part)
-            if cl:
-                rank = {"PERMISSIVE": 0, "WEAK_COPYLEFT": 1, "STRONG_COPYLEFT": 2}.get(
-                    cl, -1
-                )
-                if rank > best_rank:
-                    best_rank = rank
-                    best_val = cl
-        if best_val:
-            return best_val
-    return None
+    return classify_copyleft(row.get("_effective_license"))
+
+
+_COPYLEFT_RANK = {"PERMISSIVE": 0, "WEAK_COPYLEFT": 1, "STRONG_COPYLEFT": 2}
+
+
+def classify_copyleft(license_text: Any) -> str | None:
+    """Most restrictive `COPYLEFT_LOOKUP` class across a license's parts.
+
+    Splits comma-joined lists and ``OR`` / ``AND`` operands (parentheses
+    stripped) and classifies each part, so ``"MIT, GPL-3.0-only"`` is
+    ``STRONG_COPYLEFT``. None when no part is in the table.
+    """
+    if not isinstance(license_text, str) or not license_text:
+        return None
+    parts = [
+        p.strip(" ()")
+        for p in license_text.replace(" OR ", ",").replace(" AND ", ",").split(",")
+    ]
+    best_rank = -1
+    best_val = None
+    for part in parts:
+        cl = COPYLEFT_LOOKUP.get(part)
+        if cl and _COPYLEFT_RANK.get(cl, -1) > best_rank:
+            best_rank = _COPYLEFT_RANK[cl]
+            best_val = cl
+    return best_val
 
 
 # =============================================================================
@@ -398,34 +433,26 @@ def _map_source_labels(df: pd.DataFrame) -> pd.DataFrame:
 # =============================================================================
 
 
-def _build_summary(df: pd.DataFrame) -> dict[str, Any]:
-    """Build summary metrics from the output DataFrame for charts/KPIs."""
+def _build_summary(df: pd.DataFrame, effective_license: pd.Series) -> dict[str, Any]:
+    """Build summary metrics from the output DataFrame for charts/KPIs.
+
+    ``effective_license`` is each row's one license (see `_license_fields`),
+    aligned to ``df``; the license chart and the no-license KPI read it.
+    """
     if df.empty:
         return _empty_summary()
 
     total = len(df)
+    effective = effective_license.fillna("").astype(str)
 
-    # Unique licenses: combine declared + concluded, split by comma, deduplicate
-    license_parts = []
-    for col in ("Declared License", "Concluded License"):
-        if col in df.columns:
-            license_parts.append(
-                df[col].dropna().astype(str).str.split(",").explode().str.strip()
-            )
-    if license_parts:
-        all_licenses_series = pd.concat(license_parts, ignore_index=True)
-        all_licenses_set = set(all_licenses_series[all_licenses_series != ""])
-    else:
-        all_licenses_set = set()
-    unique_licenses = len(all_licenses_set)
+    # Unique licenses: distinct comma-separated parts of each component's
+    # effective license (the distribution chart below counts whole strings,
+    # so "MIT, Apache-2.0" is one bar but two unique licenses).
+    parts = effective.str.split(",").explode().str.strip()
+    unique_licenses = len(set(parts[parts != ""]))
 
-    # Components with no license info
-    no_license = int(
-        (
-            (df["Declared License"].fillna("") == "")
-            & (df["Concluded License"].fillna("") == "")
-        ).sum()
-    )
+    # Components with no license info in any license field
+    no_license = int((effective == "").sum())
 
     # Policy violations
     violation_count = int((df["Policy Status"] == "VIOLATION").sum())
@@ -440,11 +467,8 @@ def _build_summary(df: pd.DataFrame) -> dict[str, Any]:
         total - copyleft_strong - copyleft_weak - copyleft_permissive
     )
 
-    # License distribution (top 15 by count)
-    # Use the effective license: concluded if present, else declared
-    effective = df["Concluded License"].where(
-        df["Concluded License"].fillna("") != "", df["Declared License"]
-    )
+    # License distribution (top 15 by count) of each component's effective
+    # license.
     license_counts = (
         effective[effective.fillna("") != ""].value_counts().head(15).reset_index()
     )
@@ -604,16 +628,8 @@ def flatten_component_data(df: pd.DataFrame) -> pd.DataFrame:
     if "declaredLicenses" not in df.columns and "licenseDetails" in df.columns:
 
         def extract_licenses_summary(license_details: Any) -> str | None:
-            if isinstance(license_details, list) and license_details:
-                licenses = []
-                for ld in license_details:
-                    if isinstance(ld, dict):
-                        spdx = ld.get("spdx", "")
-                        if spdx:
-                            licenses.append(spdx)
-                        elif ld.get("license"):
-                            licenses.append(ld.get("license"))
-                return ", ".join(licenses) if licenses else None
+            if isinstance(license_details, list):
+                return coerce_license_value(license_details) or None
             return None
 
         df["declaredLicenses"] = df["licenseDetails"].apply(extract_licenses_summary)

@@ -54,6 +54,9 @@ class Component:
     purl: str | None = None
     cpes: list[str] = field(default_factory=list)
     hashes: list[tuple[str, str]] = field(default_factory=list)
+    # Match evidence (--sbom-file-evidence): (firmware path, its SHA-256 or None).
+    # The file's hash, not the component's: a library can sit inside a binary.
+    evidence_files: list[tuple[str, str | None]] = field(default_factory=list)
     supplier: str | None = None
     description: str | None = None
     homepage: str | None = None

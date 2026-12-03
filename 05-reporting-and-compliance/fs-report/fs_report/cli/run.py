@@ -1914,6 +1914,13 @@ def run_command(
         help="SBOM Export: one document per project version instead of one bundle.",
         rich_help_panel=_RECIPE_SPECIFIC,
     ),
+    sbom_file_evidence: bool = typer.Option(
+        False,
+        "--sbom-file-evidence",
+        help="SBOM Export: record each component's match-evidence files (path, plus "
+        "SHA-256 where reported). One or two extra API calls per component.",
+        rich_help_panel=_RECIPE_SPECIFIC,
+    ),
     sbom_author: Union[str, None] = typer.Option(
         None,
         "--sbom-author",
@@ -2432,6 +2439,7 @@ def run_command(
             include_vex=not no_vex,
             include_dependencies=not standalone,
             split=sbom_split,
+            file_evidence=sbom_file_evidence,
             author=sbom_author,
             sign_key=sign_key,
             sign_keyless=sign_keyless,

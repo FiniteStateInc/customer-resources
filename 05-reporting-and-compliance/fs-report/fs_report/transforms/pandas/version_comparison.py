@@ -12,6 +12,7 @@ Shows version-over-version progression for each project:
 import logging
 import time
 from collections import Counter
+from collections.abc import Callable
 from typing import Any
 
 import pandas as pd
@@ -211,7 +212,11 @@ def version_comparison_transform(
             continue
 
         result = _process_single_project(
-            pname, versions, api_client=api_client, pacer=pacer
+            pname,
+            versions,
+            api_client=api_client,
+            pacer=pacer,
+            check_cancel=additional_data.get("check_cancel"),
         )
         # Skip projects where all versions were filtered out (e.g. failed scans)
         if not result.get("progression"):
@@ -577,6 +582,7 @@ def _process_single_project(
     versions: list[dict[str, Any]],
     api_client: Any = None,
     pacer: "_RequestPacer | None" = None,
+    check_cancel: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """
     Build the progression data for a single project.
@@ -648,7 +654,7 @@ def _process_single_project(
                 pacer.wait()
             errors: list[str] = []
             ext_by_window[(start, end)] = _fetch_external_cve_changes(
-                api_client, start, end, errors=errors
+                api_client, start, end, errors=errors, check_cancel=check_cancel
             )
             if errors:
                 # Drop any pages fetched before the failure: a partial list
@@ -1878,6 +1884,8 @@ def _fetch_external_cve_changes(
     baseline_created: str,
     current_created: str,
     errors: list[str] | None = None,
+    *,
+    check_cancel: Callable[[], None] | None = None,
 ) -> dict[str, list[dict]]:
     """Fetch and classify CVE updates between two version creation dates.
 
@@ -1896,7 +1904,11 @@ def _fetch_external_cve_changes(
     # cra_compliance.py). The results are matched against this project's own
     # findings, so a portfolio-wide window loses nothing.
     updates = fetch_cve_updates_window(
-        api_client, baseline_created, current_created, errors=errors
+        api_client,
+        baseline_created,
+        current_created,
+        errors=errors,
+        check_cancel=check_cancel,
     )
     return _process_cve_updates(updates) if updates else {}
 

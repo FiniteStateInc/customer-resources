@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -26,6 +27,7 @@ from cyclonedx.model.component_evidence import (
     ComponentEvidence,
     Identity,
     IdentityField,
+    Occurrence,
 )
 from cyclonedx.model.contact import OrganizationalContact, OrganizationalEntity
 from cyclonedx.model.license import (
@@ -53,6 +55,7 @@ from cyclonedx.schema import OutputFormat, SchemaVersion
 from cyclonedx.spdx import is_supported_id as is_supported_spdx_id
 from cyclonedx.validation.json import JsonStrictValidator
 from cyclonedx.validation.xml import XmlValidator
+from jsonschema import ValidationError, validators
 from packageurl import PackageURL
 
 from fs_report import __version__
@@ -95,14 +98,21 @@ def _purl(s: str | None) -> PackageURL | None:
         return None
 
 
-def _cpe_evidence(cpes: list[str]) -> ComponentEvidence | None:
-    """CPEs beyond the first go in evidence.identity (CycloneDX 1.6+)."""
-    if len(cpes) < 2:
+def _evidence(
+    cpes: list[str], files: list[tuple[str, str | None]] | None = None
+) -> ComponentEvidence | None:
+    """CPEs beyond the first go in evidence.identity (CycloneDX 1.6+); match
+    evidence files in evidence.occurrences, each with its file's SHA-256."""
+    if len(cpes) < 2 and not files:
         return None
     return ComponentEvidence(
         identity=[
             Identity(field=IdentityField.CPE, concluded_value=x) for x in cpes[1:]
-        ]
+        ],
+        occurrences=[
+            Occurrence(location=path, additional_context=f"sha256:{h}" if h else None)
+            for path, h in files or []
+        ],
     )
 
 
@@ -125,7 +135,7 @@ def _project_component(p: ProjectNode) -> CdxComponent:
         cpe=p.cpes[0] if p.cpes else None,
         hashes=_hashes(p.hashes),
         properties=[Property(name=n, value=v) for n, v in p.properties],
-        evidence=_cpe_evidence(p.cpes),
+        evidence=_evidence(p.cpes),
     )
 
 
@@ -218,7 +228,7 @@ def _component(c: Component) -> CdxComponent:
         description=c.description or c.summary,
         external_references=refs,
         properties=[Property(name=n, value=v) for n, v in props],
-        evidence=_cpe_evidence(c.cpes),
+        evidence=_evidence(c.cpes, c.evidence_files),
         pedigree=(
             Pedigree(
                 ancestors=[
@@ -377,12 +387,16 @@ def _serialize(bom: Bom, spec: Spec, encoding: Literal["json", "xml"]) -> str:
     fmt = OutputFormat.JSON if encoding == "json" else OutputFormat.XML
     text = make_outputter(bom, fmt, _SCHEMA[spec]).output_as_string()
     comps = getattr(bom, "fs_compositions", None)
-    if not comps:
-        return text
     if encoding == "json":
         d = json.loads(text)
-        d["compositions"] = comps
-        return json.dumps(d)
+        if comps:
+            d["compositions"] = comps
+        # The library emits $schema/bomFormat/specVersion last; move them to the
+        # top so a person opening the file sees what it is (order is not semantic).
+        head = ("$schema", "bomFormat", "specVersion", "serialNumber", "version")
+        return json.dumps({k: d[k] for k in head if k in d} | d)
+    if not comps:
+        return text
     # XSD sequence: ... dependencies, compositions, properties, vulnerabilities.
     at = text.find("<vulnerabilities>")
     at = at if at >= 0 else text.rindex("</bom>")
@@ -396,12 +410,65 @@ def encode_cdx(bom: Bom, spec: Spec, encoding: Literal["json", "xml"]) -> bytes:
     return text.encode("utf-8")
 
 
+def _unique_items(validator: Any, unique: Any, instance: Any, schema: Any) -> Any:
+    """uniqueItems by canonical JSON. jsonschema compares unsortable items (the
+    component and vulnerability objects) pairwise: 16 s of a 17 s validation
+    for 5,700 vulnerabilities, against 1 s this way."""
+    # shortcut: 1 and 1.0 read as different (jsonschema: equal); the writer
+    # never emits both for one field, so no duplicate can differ only so.
+    if not (unique and validator.is_type(instance, "array")):
+        return
+    seen: set[str] = set()
+    for i, item in enumerate(instance):
+        key = json.dumps(item, sort_keys=True)
+        if key in seen:
+            # Not the array itself: thousands of vulnerabilities would make
+            # a message of megabytes.
+            yield ValidationError(
+                f"array has non-unique elements (item {i} repeats an earlier one)"
+            )
+            return
+        seen.add(key)
+
+
+@functools.cache
+def _json_validator(spec: Spec) -> Any:
+    """The library's strict CycloneDX validator, with a fast uniqueItems; None
+    when the library's internals it is built from have changed."""
+    try:
+        base = JsonStrictValidator(_SCHEMA[spec])._validator
+        fast = validators.extend(type(base), {"uniqueItems": _unique_items})
+        return fast(
+            base.schema, registry=base._registry, format_checker=base.format_checker
+        )
+    except (AttributeError, TypeError) as exc:
+        logger.warning(
+            f"Fast CycloneDX validation unavailable ({exc}); using the library's"
+        )
+        return None
+
+
+def _describe(error: Any) -> str:
+    """The rule and where it failed: not jsonschema's str(), which dumps the
+    schema and the offending instance."""
+    error = getattr(error, "data", error)  # the library wraps jsonschema's
+    message, path = getattr(error, "message", None), getattr(error, "json_path", None)
+    return f"{message} (at {path})" if message and path else str(error)
+
+
 def validate_cdx(text: str, spec: Spec, encoding: Literal["json", "xml"]) -> None:
     """Raise ValueError with the first CycloneDX schema error."""
-    validator = (JsonStrictValidator if encoding == "json" else XmlValidator)(
-        _SCHEMA[spec]
-    )
-    error = validator.validate_str(text)
+    error: Any
+    if encoding == "json":
+        fast = _json_validator(spec)
+        found = (
+            next(fast.iter_errors(json.loads(text)), None)
+            if fast is not None
+            else JsonStrictValidator(_SCHEMA[spec]).validate_str(text)
+        )
+        error = None if found is None else _describe(found)
+    else:
+        error = XmlValidator(_SCHEMA[spec]).validate_str(text)
     if error:
         raise ValueError(f"CycloneDX {spec} {encoding} validation failed: {error}")
 

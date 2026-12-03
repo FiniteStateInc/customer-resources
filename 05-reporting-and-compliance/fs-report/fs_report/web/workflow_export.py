@@ -159,6 +159,7 @@ _CONFIG_KEY_TO_FLAG: dict[str, str] = {
     "sbom_encoding": "--sbom-encoding",
     "sbom_include_vex": "--no-vex",
     "sbom_split": "--sbom-split",
+    "sbom_file_evidence": "--sbom-file-evidence",
     "sbom_author": "--sbom-author",
     "sbom_sign_key": "--sign-key",
     "sbom_sign_mode": "--sign-embedded",  # only for mode "embedded"
@@ -276,6 +277,7 @@ _BOOL_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "sbom_include_vex",
         "sbom_include_dependencies",
         "sbom_split",
+        "sbom_file_evidence",
     }
 )
 
@@ -492,6 +494,8 @@ def _sbom_export_flags(eff: dict[str, Any]) -> list[str]:
         flags.append("--no-vex")
     if o.split:
         flags.append("--sbom-split")
+    if o.file_evidence:
+        flags.append("--sbom-file-evidence")
     if o.author:
         flags.append(f"--sbom-author {_shquote(o.author)}")
     mode = str(eff.get("sbom_sign_mode") or "").strip()
@@ -1112,7 +1116,7 @@ def serialize_github_action(model: dict[str, Any]) -> str:
             unsupported_set_keys.extend(
                 f"sbom_{f}"
                 for f in ("standard", "encoding", "include_vex",
-                          "include_dependencies", "split", "author",
+                          "include_dependencies", "split", "file_evidence", "author",
                           "sign_key", "supplier", "supplier_url",
                           "supplier_email", "data_license", "completeness",
                           "primary_license", "primary_copyright")

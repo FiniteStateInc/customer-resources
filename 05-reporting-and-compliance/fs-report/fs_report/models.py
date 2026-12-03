@@ -1189,6 +1189,9 @@ class Config(BaseModel):
         True, description="SBOM Export: include dependency projects (not --standalone)."
     )
     sbom_split: bool = Field(False, description="SBOM Export: one file per project.")
+    sbom_file_evidence: bool = Field(
+        False, description="SBOM Export: component match-evidence files + hashes."
+    )
     sbom_author: str | None = Field(None, description="SBOM Export author override.")
     sbom_sign_key: str | None = Field(None, description="SBOM Export signing key.")
     sbom_sign_keyless: bool = Field(False, description="SBOM Export keyless sign.")

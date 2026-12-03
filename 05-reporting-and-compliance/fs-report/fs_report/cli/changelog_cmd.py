@@ -65,11 +65,20 @@ def _headline(description: str, width: int = 100) -> str:
     return plain
 
 
+#: Longest report name the one-line view prints (in brackets) before the
+#: description.
+_MAX_LABEL = 40
+
+
 def _fit(text: str, width: int) -> str:
-    """Trim to the terminal width, on a word boundary."""
+    """Trim to the terminal width, on a word boundary (mid-word when the first
+    word alone is too wide, rather than keeping only the placeholder)."""
     if width <= 1 or len(text) <= width:
         return text
-    return textwrap.shorten(text, width=width, placeholder=" …")
+    short = textwrap.shorten(text, width=width, placeholder=" …")
+    if short.strip() == "…":
+        return text[: width - 1] + "…"
+    return short
 
 
 def _load_changelog() -> list[dict]:
@@ -160,6 +169,11 @@ def changelog(
                 for cont in wrapped[1:]:
                     console.print(Text(" " * len(prefix) + cont))
             else:
+                # An entry may name many reports; printed whole, the label can
+                # leave the description no room at all. Shorten it here only:
+                # --report still matches, and --full still prints, every name.
+                if report_name:
+                    label = f"[{_fit(str(report_name), _MAX_LABEL)}] "
                 room = max(20, console.width - len(prefix) - len(label))
                 line = Text()
                 line.append(prefix, style=style)

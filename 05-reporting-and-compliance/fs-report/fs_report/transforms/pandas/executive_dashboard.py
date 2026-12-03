@@ -14,6 +14,8 @@ from typing import Any
 
 import pandas as pd
 
+from fs_report.transforms.pandas._license_fields import extract_license_and_source
+
 logger = logging.getLogger(__name__)
 
 # Severity ordering and colors (matches triage_prioritization / executive_summary)
@@ -339,6 +341,12 @@ def _build_open_issues_pie(df: pd.DataFrame) -> dict[str, Any]:
     return {"labels": labels, "data": data, "backgroundColor": colors}
 
 
+def _license_parts(comp: dict[str, Any]) -> list[str]:
+    """The component's licenses (shared precedence), one per comma-joined part."""
+    license_name = extract_license_and_source(comp)[0]
+    return [p.strip() for p in license_name.split(",") if p.strip()]
+
+
 def _build_license_bar(
     components: list[dict[str, Any]], project_ids: set[str]
 ) -> dict[str, Any]:
@@ -358,15 +366,9 @@ def _build_license_bar(
         if project_ids and pid and pid not in project_ids:
             continue
 
-        license_name = (
-            comp.get("declaredLicenses")
-            or comp.get("declaredLicense")
-            or comp.get("license")
-            or "Unknown"
-        )
-        if not license_name or license_name.strip() == "":
-            license_name = "Unknown"
-        license_counts[license_name] += 1
+        # One bar per license, as Assessment Overview and Customer Brief count
+        # them: a multi-license component counts toward each of its licenses.
+        license_counts.update(_license_parts(comp) or ["Unknown"])
 
     if not license_counts:
         return {"labels": [], "data": []}
@@ -381,8 +383,12 @@ def _build_license_bar(
 def _build_license_kpis(
     components: list[dict[str, Any]], project_ids: set[str]
 ) -> dict[str, Any]:
-    """Build license health KPIs: copyleft breakdown, permissive count, etc."""
-    from fs_report.transforms.pandas.component_list import COPYLEFT_LOOKUP
+    """Build license health KPIs: copyleft breakdown, permissive count, etc.
+
+    Each component is classified once, by the most restrictive of its
+    licenses; ``unique_licenses`` counts distinct licenses, not combinations.
+    """
+    from fs_report.transforms.pandas.component_list import classify_copyleft
 
     if not components:
         return {
@@ -415,20 +421,14 @@ def _build_license_kpis(
             continue
 
         total += 1
-        license_name = (
-            comp.get("declaredLicenses")
-            or comp.get("declaredLicense")
-            or comp.get("license")
-            or ""
-        )
-        if not license_name or license_name.strip() == "":
+        license_name = extract_license_and_source(comp)[0]
+        if not license_name:
             no_license += 1
             continue
 
-        license_name = license_name.strip()
-        seen_licenses.add(license_name)
+        seen_licenses.update(_license_parts(comp))
 
-        classification = COPYLEFT_LOOKUP.get(license_name)
+        classification = classify_copyleft(license_name)
         if classification == "STRONG_COPYLEFT":
             strong += 1
         elif classification == "WEAK_COPYLEFT":

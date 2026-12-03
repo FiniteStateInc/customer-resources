@@ -24,6 +24,10 @@ file paths where the component was detected):
 * Helix → ``/public/v0/components/{pvid}/{cid}/evidence``
 * Alloy/legacy → ``/fs/v1/projects/versions/{pvid}/components/{cid}/evidence``
 
+``fetch_evidence_record`` returns the raw response; SBOM Export
+(``sbom_export.collect._evidence_files``) also reads each matched file's
+SHA-256 from ``evidence.subcomponent[].file_hash`` where the response has it.
+
 Each route 404s on the *other* back-end, so ``_fetch_evidence_for_component``
 tries one and falls back to the other (``_evidence_endpoints`` orders the
 attempts by id shape purely to avoid a wasted first call). The fallback —
@@ -49,6 +53,7 @@ from typing import Any, cast
 import pandas as pd
 
 from fs_report.models import Config, QueryConfig, QueryParams
+from fs_report.transforms.pandas._license_fields import resolve_license_frame
 from fs_report.transforms.pandas.component_list import (
     SOURCE_LABELS,
     flatten_component_data,
@@ -126,7 +131,7 @@ def _evidence_endpoints(pvid: str, component_id: str) -> list[str]:
     return [helix, alloy] if _is_uuid(pvid) else [alloy, helix]
 
 
-def _evidence_workers() -> int:
+def evidence_workers() -> int:
     raw = os.environ.get("FS_REPORT_EVIDENCE_WORKERS")
     if not raw:
         return _DEFAULT_EVIDENCE_WORKERS
@@ -186,6 +191,11 @@ def cve_component_evidence_pandas_transform(
             "evidence_summary": _empty_summary(),
         }
 
+    # Resolve each license from the API's own fields BEFORE flattening, as
+    # Component List and Human Readable SBOM do: flatten fills a missing
+    # `declaredLicenses` column from the generic `licenseDetails`, which would
+    # pass a generic license off as a declared one.
+    df["_license_name"], _ = resolve_license_frame(df)
     df = flatten_component_data(df)
 
     # Resolve the project version. Prefer an explicit --version; otherwise fall
@@ -378,7 +388,7 @@ def _fetch_findings_per_component_parallel(
     sev_by_cid: dict[str, dict[str, int]] = {}
     if not component_ids:
         return cves_by_cid, sev_by_cid, 0
-    workers = _evidence_workers()
+    workers = evidence_workers()
     logger.info(
         "Fetching CVE findings for %d components with %d worker(s)",
         len(component_ids),
@@ -529,10 +539,8 @@ def _collapse_to_top_archive(path: str) -> str:
     return path
 
 
-def _fetch_evidence_for_component(
-    api_client: Any, pvid: str, component_id: str
-) -> list[str]:
-    """Return the deduplicated list of file paths for one component.
+def fetch_evidence_record(api_client: Any, pvid: str, component_id: str) -> Any:
+    """Return the raw match-evidence response for one component.
 
     Tries each candidate endpoint in order (see ``_evidence_endpoints``),
     falling back to the next when one fails — the wrong-back-end route 404s,
@@ -547,14 +555,21 @@ def _fetch_evidence_for_component(
     for endpoint in endpoints:
         query = QueryConfig(endpoint=endpoint, params=QueryParams())
         try:
-            response = api_client.fetch_data(query)
+            return api_client.fetch_data(query)
         except Exception as exc:  # 404 on the wrong back-end, or a real error
             last_exc = exc
-            continue
-        return _paths_from_evidence_response(response)
     if last_exc is not None:
         raise last_exc
     return []
+
+
+def _fetch_evidence_for_component(
+    api_client: Any, pvid: str, component_id: str
+) -> list[str]:
+    """Return the deduplicated list of file paths for one component."""
+    return _paths_from_evidence_response(
+        fetch_evidence_record(api_client, pvid, component_id)
+    )
 
 
 def _paths_from_evidence_response(response: Any) -> list[str]:
@@ -590,7 +605,7 @@ def _fetch_evidence_parallel(
     errors = 0
     if not component_ids:
         return results, 0
-    workers = _evidence_workers()
+    workers = evidence_workers()
     logger.info(
         "Fetching evidence for %d components with %d worker(s)",
         len(component_ids),
@@ -626,25 +641,6 @@ def _source_label(sources: Any) -> str:
         if label and label not in labels:
             labels.append(label)
     return ", ".join(labels)
-
-
-def _licenses_names(row: pd.Series) -> str:
-    for field in ("concludedLicenses", "declaredLicenses"):
-        val = row.get(field)
-        if isinstance(val, str) and val:
-            return val
-        if isinstance(val, list) and val:
-            # license arrays sometimes hold dicts with 'spdx' or 'license'
-            parts: list[str] = []
-            for entry in val:
-                if isinstance(entry, dict):
-                    parts.append(str(entry.get("spdx") or entry.get("license") or ""))
-                elif entry:
-                    parts.append(str(entry))
-            joined = ", ".join(p for p in parts if p)
-            if joined:
-                return joined
-    return ""
 
 
 def _licenses_types(row: pd.Series) -> str:
@@ -709,7 +705,9 @@ def _build_output_dataframe(
 
     out["CDX Type"] = _str_col("type")
     out["Supplier"] = _str_col("supplier")
-    out["Licenses - names"] = df.apply(_licenses_names, axis=1)
+    # Resolved before flattening (see the transform) by the precedence every
+    # report shares, so it agrees with `_licenses_types`' detail arrays.
+    out["Licenses - names"] = _str_col("_license_name")
     out["Licenses - types"] = df.apply(_licenses_types, axis=1)
     out["Source"] = df["source"].apply(_source_label) if "source" in df.columns else ""
     out["Status"] = _str_col("status")

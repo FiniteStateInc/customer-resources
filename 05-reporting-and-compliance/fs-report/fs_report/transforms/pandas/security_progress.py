@@ -356,7 +356,9 @@ def _scoped_cve_updates(
     so an empty tree skips it entirely.
     """
     if not getattr(config, "folder_filter", None):
-        return _fetch_cve_updates(api_client, config)
+        return _fetch_cve_updates(
+            api_client, config, check_cancel=additional_data.get("check_cancel")
+        )
     folder_project_ids = additional_data.get("folder_project_ids")
     if folder_project_ids is not None and not folder_project_ids:
         return []
@@ -369,7 +371,10 @@ def _scoped_cve_updates(
         )
         return []
     return scope_updates_to_projects(
-        _fetch_cve_updates(api_client, config), folder_project_ids
+        _fetch_cve_updates(
+            api_client, config, check_cancel=additional_data.get("check_cancel")
+        ),
+        folder_project_ids,
     )
 
 

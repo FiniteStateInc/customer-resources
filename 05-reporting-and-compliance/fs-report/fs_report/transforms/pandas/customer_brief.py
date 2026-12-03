@@ -25,6 +25,7 @@ from typing import Any
 import pandas as pd
 
 from fs_report.models import Config
+from fs_report.transforms.pandas._license_fields import extract_license_and_source
 
 logger = logging.getLogger(__name__)
 
@@ -689,11 +690,7 @@ def customer_brief_transform(
                 pv = _safe_str(pv_field)
             if _lic_version_ids and pv not in _lic_version_ids:
                 continue
-            lic_str = (
-                _safe_str(comp.get("declaredLicenses"))
-                or _safe_str(comp.get("concludedLicenses"))
-                or _safe_str(comp.get("licenses"))
-            )
+            lic_str, _ = extract_license_and_source(comp)
             if lic_str:
                 for part in lic_str.split(","):
                     part = part.strip()

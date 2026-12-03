@@ -3461,6 +3461,11 @@ class ReportEngine:
                 batch_query,
                 show_progress=False,
                 skip_cache_store=True,
+                # Several versions: a first page that times out at the
+                # smallest page size splits the batch at once rather than
+                # after the floor's 30 s + 60 s retries. A lone version, with
+                # nothing left to split, keeps them.
+                db_timeout_floor_retries=0 if len(batch_ids) > 1 else None,
             )
         except Exception as e:
             if not is_db_timeout_error(e):
@@ -10173,6 +10178,7 @@ class ReportEngine:
                 "Platform Usage",
             ):
                 additional_data["api_client"] = self.api_client
+                additional_data["check_cancel"] = self._check_cancel
                 if "domain" not in additional_data:
                     additional_data["domain"] = self.config.domain
                 if (
@@ -12510,7 +12516,13 @@ class ReportEngine:
         try:
             results = (
                 self.api_client.fetch_all_with_resume(
-                    batch_query, show_progress=False, skip_cache_store=True
+                    batch_query,
+                    show_progress=False,
+                    skip_cache_store=True,
+                    # As in _fetch_version_batch: several versions split at
+                    # once when the first page times out at the floor; a lone
+                    # version keeps the retries.
+                    db_timeout_floor_retries=0 if len(batch_ids) > 1 else None,
                 )
                 or []
             )

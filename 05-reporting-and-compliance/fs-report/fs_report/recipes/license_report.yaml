@@ -8,8 +8,9 @@ description: >
   License risk analysis report showing component licenses grouped by risk
   category (Permissive, Weak Copyleft, Strong Copyleft, Proprietary/Restricted,
   Unknown). Includes risk and policy distribution charts plus a per-component
-  detail table (Folder, Project, Component, Version, Risk Category, License,
-  Policy Status, URL). Works at both project and folder level.
+  detail table (Folder, Project, Component, Version, Risk Category, License
+  Expression, License, License Source, Policy Status, Attribution Required,
+  URL). Works at both project and folder level.
 execution_order: 35
 auto_run: false
 

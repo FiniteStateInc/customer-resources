@@ -32,6 +32,7 @@ from typing import Any
 import pandas as pd
 
 from fs_report.models import Config
+from fs_report.transforms.pandas._license_fields import extract_license_and_source
 
 logger = logging.getLogger(__name__)
 
@@ -601,11 +602,7 @@ def assessment_overview_transform(
                 pv = _safe_str(pv_field)
             if version_ids_lic and pv not in version_ids_lic:
                 continue
-            lic_str = (
-                _safe_str(comp.get("declaredLicenses"))
-                or _safe_str(comp.get("concludedLicenses"))
-                or _safe_str(comp.get("licenses"))
-            )
+            lic_str, _ = extract_license_and_source(comp)
             if lic_str:
                 for part in lic_str.split(","):
                     part = part.strip()
@@ -634,11 +631,7 @@ def assessment_overview_transform(
                     "name": _safe_str(comp.get("name"), "Unknown"),
                     "version": _safe_str(comp.get("version"), ""),
                     "type": _safe_str(comp.get("type"), ""),
-                    "license": (
-                        _safe_str(comp.get("declaredLicenses"))
-                        or _safe_str(comp.get("concludedLicenses"))
-                        or ""
-                    ),
+                    "license": extract_license_and_source(comp)[0],
                 }
             )
         component_inventory.sort(key=lambda c: c["name"].lower())

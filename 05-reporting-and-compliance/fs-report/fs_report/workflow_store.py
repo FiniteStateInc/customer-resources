@@ -277,6 +277,7 @@ _VALID_OVERRIDE_BOOL_KEYS = frozenset(
         "sbom_include_vex",
         "sbom_include_dependencies",
         "sbom_split",
+        "sbom_file_evidence",
     }
 )
 _VALID_OVERRIDE_INT_KEYS = frozenset({"top", "triage"})

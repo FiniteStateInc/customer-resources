@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from cyclonedx.model import ExternalReference, ExternalReferenceType, XsUri
-from jsonschema import Draft202012Validator, validators
+from jsonschema import Draft202012Validator, ValidationError, validators
 from spdx_tools.spdx.model import (
     Checksum,
     ChecksumAlgorithm,
@@ -77,6 +77,12 @@ def _any_of(validator: Any, any_of: Any, instance: Any, schema: Any) -> Any:
 _Spdx3Validator = validators.extend(Draft202012Validator, {"anyOf": _any_of})
 
 
+def _spdx3_schema() -> dict[str, Any]:
+    path = Path(__file__).parents[1] / "schemas/spdx-json-schema-3.0.1.json"
+    schema: dict[str, Any] = json.loads(path.read_text())
+    return schema
+
+
 @functools.cache
 def _spdx3_validator(type_: str | None = None) -> Any:
     """The official SPDX 3.0.1 JSON schema; with ``type_``, one @graph item's.
@@ -86,8 +92,7 @@ def _spdx3_validator(type_: str | None = None) -> Any:
     Every class $def is ``if type == T``, so an item of type T can only match
     $def T: checking it against that $def alone is the same verdict.
     """
-    path = Path(__file__).parents[1] / "schemas/spdx-json-schema-3.0.1.json"
-    schema = json.loads(path.read_text())
+    schema = _spdx3_schema()
     if type_ is not None:
         schema = {
             "$schema": schema["$schema"],
@@ -99,14 +104,93 @@ def _spdx3_validator(type_: str | None = None) -> Any:
     return _Spdx3Validator(schema)
 
 
+# Keywords that can evaluate a top-level property other than by a plain
+# ``properties`` entry: a class using one keeps the full unevaluatedProperties.
+_DYNAMIC_KEYS = {
+    "anyOf",
+    "oneOf",
+    "not",
+    "patternProperties",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "dependentSchemas",
+}
+
+
+def _declared(defs: dict[str, Any], node: dict[str, Any]) -> set[str] | None:
+    """Top-level property names ``node`` evaluates, following $ref / allOf, or
+    None when anything else could evaluate one — a conditional among them:
+    below a class's root nothing says its ``if`` holds."""
+    if (_DYNAMIC_KEYS | {"if", "then", "else"}) & node.keys():
+        return None
+    names = set(node.get("properties", {}))
+    subs = list(node.get("allOf", []))
+    if "$ref" in node:
+        ref = node["$ref"]
+        if not ref.startswith("#/$defs/") or ref[8:] not in defs:
+            return None
+        subs.append(defs[ref[8:]])
+    for sub in subs:
+        found = _declared(defs, sub)
+        if found is None:
+            return None
+        names |= found
+    return names
+
+
+def _class_keys(defs: dict[str, Any], type_: str) -> set[str] | None:
+    """Keys a ``type_`` item may carry, when its class is the plain
+    ``if type == T / then / else`` shape: the ``if`` holds for that item, so
+    ``if`` and ``then`` are evaluated and ``else`` is not."""
+    root = defs.get(type_)
+    if not isinstance(root, dict) or root.keys() != {"if", "then", "else"}:
+        return None
+    type_only = {
+        "type": "object",
+        "properties": {"type": {"const": type_}},
+        "required": ["type"],
+    }
+    if root["if"] != type_only:
+        return None
+    if_keys, then_keys = _declared(defs, root["if"]), _declared(defs, root["then"])
+    return None if if_keys is None or then_keys is None else if_keys | then_keys
+
+
+@functools.cache
+def _spdx3_item_check(type_: str) -> tuple[Any, frozenset[str] | None]:
+    """(validator, allowed top-level keys) for one @graph item type.
+
+    unevaluatedProperties is ~80% of item validation (2.8 ms → 0.6 ms per
+    vulnerability, live OpenWRT 2026-11-02). Where a class only declares
+    properties through $ref / allOf below its if-then, every subschema must
+    pass, so the evaluated keys are exactly the declared ones: a set check gives the
+    same verdict. Any other class keeps the full schema (allowed = None).
+    """
+    allowed = _class_keys(_spdx3_schema()["$defs"], type_)
+    if allowed is None:
+        return _spdx3_validator(type_), None
+    schema = dict(_spdx3_validator(type_).schema)
+    del schema["unevaluatedProperties"]
+    return _Spdx3Validator(schema), frozenset(allowed)
+
+
+def _item_errors(item: Any) -> Any:
+    type_ = item.get("type") if isinstance(item, dict) else None
+    validator, allowed = _spdx3_item_check(str(type_))
+    if allowed is not None:
+        extra = sorted(item.keys() - allowed)
+        if extra:
+            yield ValidationError(
+                f"Unevaluated properties are not allowed ({extra[0]!r} was unexpected)"
+            )
+    yield from validator.iter_errors(item)
+
+
 def _spdx3_error(graph: dict[str, Any]) -> str | None:
     """First SPDX 3.0.1 schema error in a JSON-LD document, or None."""
     errors = itertools.chain(
         _spdx3_validator().iter_errors(graph | {"@graph": []}),
-        *(
-            _spdx3_validator(str(item.get("type"))).iter_errors(item)
-            for item in graph["@graph"]
-        ),
+        *(_item_errors(item) for item in graph["@graph"]),
     )
     error = next(errors, None)
     return None if error is None else error.message
@@ -338,7 +422,8 @@ def run_sbom_export(
 
     ``check_cancel`` raises (the engine's ReportCancelled) once the run is
     stopped; it is called before each page of every component, finding and
-    dependency fetch (and every half second of a retry wait), before writing,
+    dependency fetch (and every half second of a retry wait), before each
+    match-evidence lookup, before writing,
     before signing and after signing, so a stopped run never reports success.
 
     Raises SbomOptionsError / AmbiguousProjectError / LookupError / SigningError.

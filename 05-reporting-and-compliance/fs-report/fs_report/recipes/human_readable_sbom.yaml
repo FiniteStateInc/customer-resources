@@ -95,8 +95,8 @@ output:
       source: "API /components: supplier"
       description: "Supplier or originator of the component. Often blank for binary-identified components."
     - name: licenses
-      source: "API /components: concludedLicenses, then declaredLicenses, then licenses; then concludedLicenseDetails, declaredLicenseDetails, licenseDetails (LicenseDetail.spdx)"
-      description: "Effective license, preferring a user-set concluded license over the auto-detected declared one. Falls back to the legacy flat licenses field, which is the only place some components carry a license at all. When all three flat fields are blank the structured *LicenseDetails arrays are read in the same precedence and their SPDX ids are used — some components carry a license ONLY there, and a blank in this column would read as unlicensed. A multi-license value is joined with commas."
+      source: "API /components: concludedLicenses, concludedLicenseDetails; then declaredLicenses, declaredLicense, declaredLicenseDetails; then licenses, license, licenseDetails (LicenseDetail.spdx)"
+      description: "Effective license, by the precedence every report shares: a user-set concluded license over the auto-detected declared one, then the generic fields (the legacy flat licenses field is the only place some components carry a license at all). Within each kind the string field is read before its structured *LicenseDetails array, whose SPDX ids are used — some components carry a license ONLY there, and a blank in this column would read as unlicensed. A multi-license value is joined with commas."
     - name: release_date
       source: "API /components: releaseDate"
       description: "Upstream release date of this component version, when known. Blank is common and is not a data error."
