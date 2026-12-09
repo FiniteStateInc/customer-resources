@@ -50,7 +50,7 @@ python3 mark_cip_fixed.py --project-version-id <id> --cip-release v4.19.325-cip1
 | `--component-name` | `linux`, `linux kernel`, `linux_kernel`, `kernel` | kernel component name(s), case-insensitive, repeatable |
 | `--component-id` | | only this kernel component. Required when the project version holds more than one kernel component: the script stops and lists them with their IDs, because one `--cip-release` describes one kernel |
 | `--component-version` | | only the kernel component at this version, when that picks out exactly one |
-| `--overwrite` | off | also update findings that already have a VEX status |
+| `--overwrite` | off | also update findings that already have a VEX status (`OPEN` and `UNKNOWN` count as no status) |
 | `--ref` | `master` | tracker git ref to use |
 | `--cip-sec-dir` | download | use a local git checkout of the tracker instead; its commit is the one linked in each reason, so its HEAD must be a commit of the official cip-kernel-sec project (checked against gitlab.com) with no local changes under `issues/` |
 | `--csv` | `cip-triage-<id>.csv` | decision report path |
@@ -71,7 +71,7 @@ Every kernel CVE finding gets one decision in the CSV. Only `fixed` is written.
 | `ignored_by_cip` | CIP marks it as not relevant to the branch; the reason is in the CSV. Not proof for your kernel configuration |
 | `not_fixed` | CIP has no fix for the branch: genuinely open |
 | `not_tracked` | No tracker entry for this CVE |
-| `already_triaged` | Would be resolved, but the finding already has a status (use `--overwrite`) |
+| `already_triaged` | Would be resolved, but the finding already has a status other than `OPEN` or `UNKNOWN` (use `--overwrite`) |
 
 Findings are updated by their unique finding ID, so a CVE that also affects another component is never touched. Writes go through the bulk status endpoint in batches of 50, retrying on 409/429/5xx. With `--apply`, every batch is attempted and the CSV's `result` column records each finding's outcome (`set to RESOLVED`, or `failed: <reason>`); the script exits 1 if any failed. A rerun retries only the failures, because findings already resolved are skipped as `already_triaged`.
 

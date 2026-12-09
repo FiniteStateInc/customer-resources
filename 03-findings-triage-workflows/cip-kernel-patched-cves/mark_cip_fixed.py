@@ -184,8 +184,9 @@ def branch_problem(release, branch):
 
 
 def tracker_has_branch(issues, branch):
-    """Whether any tracker entry mentions the branch, so a typo or a series
-    CIP doesn't maintain is caught instead of reading as "no fix" everywhere."""
+    """Whether any tracker entry records a fix or ignore for the branch. When
+    none does, main warns: a typo or unmaintained series would otherwise read
+    silently as "no fix" everywhere (a brand-new branch can also have none)."""
     return any(branch in issue[key] for issue in issues.values()
                for key in ("fixed-by", "fixed-version", "ignore"))
 
@@ -518,7 +519,8 @@ def main(argv=None):
     sha, issues = load_tracker(args.ref, args.cip_sec_dir)
     print(f"CIP kernel-sec: {len(issues)} CVE entries at {sha}")
     if not tracker_has_branch(issues, branch):
-        die(f"the CIP kernel-sec tracker has no entries for branch {branch}; check --branch / --cip-release")
+        print(f"warning: no CIP kernel-sec entry records a fix or ignore for branch {branch}. Check --branch "
+              "and --cip-release; if the branch is right, every CVE will read as not_fixed.", file=sys.stderr)
     print(f"Branch {branch}, this build is {args.cip_release}")
 
     client = Client(args.domain, args.token)
