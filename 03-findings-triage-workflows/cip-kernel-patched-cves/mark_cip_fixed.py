@@ -167,12 +167,20 @@ def branch_kind(branch):
     return "cip-rt" if branch.endswith("-rt") else "cip"
 
 
-def comparable(release_kind_, branch_kind_):
-    """Whether a release's numbers can be compared with a branch's tags. Same
-    kind always; also an -rt release against its base cip branch, because
-    cipN-rtM is built on cipN and so carries every base fix up to cipN:
-    (137, 51) >= (119, 0) reads correctly."""
-    return release_kind_ == branch_kind_ or (release_kind_, branch_kind_) == ("cip-rt", "cip")
+def branch_problem(release, branch):
+    """Why --cip-release can't be checked against --branch, or None if it can.
+    The branch must be the release's kernel series, and its releases of the
+    same kind: an -rt release may also use its base cip branch, because
+    cipN-rtM is built on cipN and so carries every base fix up to cipN
+    ((137, 51) >= (119, 0) reads correctly)."""
+    series, branch_series = mainline_version(release), mainline_version(branch.split("/", 1)[-1])
+    if series is None or series != branch_series:
+        return f"--cip-release {release} is not on the kernel series of branch {branch}"
+    kinds = (release_kind(release), branch_kind(branch))
+    if kinds[0] != kinds[1] and kinds != ("cip-rt", "cip"):
+        return (f"--cip-release {release} is a {kinds[0]} release but branch {branch} carries {kinds[1]} "
+                "releases; their release numbers can't be compared")
+    return None
 
 
 def pick_kernel(findings, version=None, component_id=None):
@@ -301,12 +309,17 @@ def load_tracker(ref, local_dir):
                                  text=True, check=True).stdout.strip()
             dirty = subprocess.run(["git", "-C", local_dir, "status", "--porcelain", "--", "issues"],
                                    capture_output=True, text=True, check=True).stdout.strip()
+            published = subprocess.run(["git", "-C", local_dir, "branch", "-r", "--contains", "HEAD"],
+                                       capture_output=True, text=True, check=True).stdout.strip()
         except (OSError, subprocess.CalledProcessError):
             die(f"--cip-sec-dir {local_dir} must be a git checkout of cip-kernel-sec "
                 "(its commit is linked in every reason)")
         if dirty:
-            die(f"--cip-sec-dir {local_dir} has local changes under issues/; commit or discard them, "
+            die(f"--cip-sec-dir {local_dir} has local changes under issues/; discard them, "
                 "so the linked commit matches the files read")
+        if not published:
+            die(f"--cip-sec-dir {local_dir} is at {sha[:12]}, which is on no remote branch, so the tracker "
+                "links in each reason would not resolve; check out a commit fetched from gitlab.com")
         idir = os.path.join(local_dir, "issues")
         try:
             for name in os.listdir(idir):
@@ -478,9 +491,9 @@ def main(argv=None):
     if target is None:
         die(f"--cip-release {args.cip_release!r} has no cipN/stN release number")
     branch = args.branch or default_branch(args.cip_release)
-    if not comparable(release_kind(args.cip_release), branch_kind(branch)):
-        die(f"--cip-release {args.cip_release} is a {release_kind(args.cip_release)} release but branch "
-            f"{branch} carries {branch_kind(branch)} releases; their release numbers can't be compared")
+    problem = branch_problem(args.cip_release, branch)
+    if problem:
+        die(problem)
     names = {n.strip().lower() for n in (args.component_name or KERNEL_COMPONENT_NAMES)}
 
     sha, issues = load_tracker(args.ref, args.cip_sec_dir)
@@ -492,7 +505,10 @@ def main(argv=None):
         findings = list(client.kernel_findings(args.project_version_id, names))
     except ApiError as e:
         die(str(e))
+    out = args.csv or f"cip-triage-{args.project_version_id}.csv"
     if not findings:
+        with open(out, "w", newline="", encoding="utf-8") as fh:
+            csv.DictWriter(fh, fieldnames=CSV_COLUMNS).writeheader()
         print(f"No open CVE findings on a component named {sorted(names)} in {args.project_version_id}. "
               "Nothing to do. (Check --component-name if the kernel component has another name.)")
         return
@@ -528,8 +544,6 @@ def main(argv=None):
                       f"Release: {proof['cip_release_url']}. Source: CIP kernel-sec {proof['tracker_url']}")
             to_write.append({"findingId": f["id"], "status": args.status, "reason": reason})
             matches.append({**rows[-1], **proof, "new_status": args.status, "reason": reason})
-
-    out = args.csv or f"cip-triage-{args.project_version_id}.csv"
 
     def write_report():
         with open(out, "w", newline="", encoding="utf-8") as fh:
@@ -620,10 +634,14 @@ ignore:
     assert release_kind("v4.19.325-cip137") == branch_kind("cip/4.19") == "cip"
     assert release_kind("v4.19.325-cip137-rt51") == branch_kind("cip/4.19-rt") == "cip-rt"
     assert release_kind("v4.19-st5") == branch_kind("cip/4.19-st") == "st"
-    assert not comparable(release_kind("v4.19.325-cip137"), branch_kind("cip/4.19-st"))
-    assert not comparable(release_kind("v4.19-st5"), branch_kind("cip/4.19"))
-    assert comparable(release_kind("v4.19.325-cip137-rt51"), branch_kind("cip/4.19"))  # rt carries base fixes
-    assert not comparable(release_kind("v4.19.325-cip137"), branch_kind("cip/4.19-rt"))
+    assert branch_problem("v4.19.325-cip137", "cip/4.19") is None
+    assert branch_problem("v4.19.325-cip137", "cip/4.19-st")              # cipN vs stN counters
+    assert branch_problem("v4.19-st5", "cip/4.19")
+    assert branch_problem("v4.19.325-cip137-rt51", "cip/4.19") is None    # rt carries base fixes
+    assert branch_problem("v4.19.325-cip137-rt51", "cip/4.19-rt") is None
+    assert branch_problem("v4.19.325-cip137", "cip/4.19-rt")
+    assert branch_problem("v4.19.325-cip137-rt51", "cip/5.10")            # another kernel series
+    assert branch_problem("v4.19.325-cip137", "cip/5.10")
     assert evaluate(issue, "cip/4.19", (137, 51))[0] == "fixed"        # rt build, base branch tag cip119
 
     # Kernel selection: components are told apart by ID, even with equal name and version.
@@ -667,7 +685,14 @@ ignore:
                 fh.write(sample)
             subprocess.run(git + ["add", "-A"], check=True, capture_output=True)
             subprocess.run(git + ["commit", "-qm", "t"], check=True, capture_output=True)
-            sha, loaded = load_tracker("master", tmp)
+            assert refused(tmp)                                          # commit on no remote branch
+            with tempfile.TemporaryDirectory() as origin:
+                subprocess.run(["git", "init", "-q", "--bare", origin], check=True, capture_output=True)
+                subprocess.run(git + ["remote", "add", "origin", origin], check=True, capture_output=True)
+                subprocess.run(git + ["push", "-q", "origin", "HEAD:refs/heads/master"], check=True,
+                               capture_output=True)
+                subprocess.run(git + ["fetch", "-q", "origin"], check=True, capture_output=True)
+                sha, loaded = load_tracker("master", tmp)
             assert len(sha) == 40 and loaded["CVE-2020-0001"]["fixed-version"]["cip/4.19"] == ["v4.19.325-cip119"]
             with open(os.path.join(tmp, "issues", "CVE-2020-0001.yml"), "a", encoding="utf-8") as fh:
                 fh.write("\n# edited\n")
