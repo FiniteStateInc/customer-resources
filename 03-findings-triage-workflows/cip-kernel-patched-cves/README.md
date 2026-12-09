@@ -41,17 +41,18 @@ python3 mark_cip_fixed.py --project-version-id <id> --cip-release v4.19.325-cip1
 python3 mark_cip_fixed.py --project-version-id <id> --cip-release v4.19.325-cip137 --apply
 ```
 
-`--cip-release` is the CIP tag your kernel was built from. The kernel banner shows it: `4.19.325-cip137-st21` is `v4.19.325-cip137` (the cip137 tree carries both the `-cip137` and `-st21` version suffixes). A real-time kernel (`-cip137-rt51`) maps to the `cip/4.19-rt` branch and an ST release (`v4.19-st5`) to `cip/4.19-st` automatically. On the `-rt` branch the rt counter is compared too, so a fix in `cip137-rt52` is not applied to a `cip137-rt51` build. The script refuses a `--branch` whose releases are of a different kind from `--cip-release` (for example a `cipN` release with `cip/4.19-st`), because their release numbers are unrelated.
+`--cip-release` is the CIP tag your kernel was built from. The kernel banner shows it: `4.19.325-cip137-st21` is `v4.19.325-cip137` (the cip137 tree carries both the `-cip137` and `-st21` version suffixes). A real-time kernel (`-cip137-rt51`) maps to the `cip/4.19-rt` branch and an ST release (`v4.19-st5`) to `cip/4.19-st` automatically. On the `-rt` branch the rt counter is compared too, so a fix in `cip137-rt52` is not applied to a `cip137-rt51` build. The script refuses a `--branch` whose releases are of a different kind from `--cip-release` (for example a `cipN` release with `cip/4.19-st`), because their release numbers are unrelated. An `-rt` release may be checked against its base branch (`--branch cip/4.19`), since `cipN-rtM` is built on `cipN` and carries every base-branch fix up to it.
 
 | Option | Default | Purpose |
 |---|---|---|
 | `--branch` | from `--cip-release` | kernel-sec branch, e.g. `cip/4.19`, `cip/5.10-rt` |
 | `--status` | `RESOLVED` | or `RESOLVED_WITH_PEDIGREE` (CycloneDX: fixed, with commit history as evidence) |
 | `--component-name` | `linux`, `linux kernel`, `linux_kernel`, `kernel` | kernel component name(s), case-insensitive, repeatable |
-| `--component-version` | all | only the kernel component at this version, repeatable. Required when the project version holds more than one kernel component: the script stops and lists them, because one `--cip-release` describes one kernel |
+| `--component-id` | | only this kernel component. Required when the project version holds more than one kernel component: the script stops and lists them with their IDs, because one `--cip-release` describes one kernel |
+| `--component-version` | | only the kernel component at this version, when that picks out exactly one |
 | `--overwrite` | off | also update findings that already have a VEX status |
 | `--ref` | `master` | tracker git ref to use |
-| `--cip-sec-dir` | download | use a local git checkout of the tracker instead; its commit is the one linked in each reason |
+| `--cip-sec-dir` | download | use a local git checkout of the tracker instead; its commit is the one linked in each reason, so local changes under `issues/` are refused |
 | `--csv` | `cip-triage-<id>.csv` | decision report path |
 | `--export-matches PATH` | off | also write a CSV of only the matching findings (finding ID, CVE, CIP release that fixed it, and proof links: `cip_commit_urls`, `cip_release_url`, `mainline_fix_urls`, `tracker_url`, plus the reason that will be written) |
 | `--self-check` | | run the built-in tests and exit |

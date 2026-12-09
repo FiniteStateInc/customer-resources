@@ -28,6 +28,7 @@ Python 3 standard library only.
 """
 
 import argparse
+import contextlib
 import csv
 import email.utils
 import datetime
@@ -38,6 +39,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -165,6 +167,47 @@ def branch_kind(branch):
     return "cip-rt" if branch.endswith("-rt") else "cip"
 
 
+def comparable(release_kind_, branch_kind_):
+    """Whether a release's numbers can be compared with a branch's tags. Same
+    kind always; also an -rt release against its base cip branch, because
+    cipN-rtM is built on cipN and so carries every base fix up to cipN:
+    (137, 51) >= (119, 0) reads correctly."""
+    return release_kind_ == branch_kind_ or (release_kind_, branch_kind_) == ("cip-rt", "cip")
+
+
+def pick_kernel(findings, version=None, component_id=None):
+    """Narrow the findings to one kernel component. One --cip-release describes
+    one kernel, so resolving two kernel components from it would be wrong:
+    components are told apart by ID (two can share a name and version).
+    Raises ValueError, listing the components, unless exactly one remains."""
+    def comp(f):
+        return f.get("component") or {}
+
+    def ident(f):
+        c = comp(f)
+        return c.get("id") or f"{c.get('name', '')} {c.get('version', '')}"
+
+    def listing(fs):
+        kernels = {}
+        for f in fs:
+            kernels.setdefault(ident(f), [comp(f), 0])[1] += 1
+        return kernels, "\n".join(f"  id {k}: {c.get('name', '')} {c.get('version', '')} ({n} findings)"
+                                  for k, (c, n) in sorted(kernels.items()))
+
+    chosen = findings
+    if component_id:
+        chosen = [f for f in chosen if comp(f).get("id") == component_id.strip()]
+    if version:
+        chosen = [f for f in chosen if (comp(f).get("version") or "").strip().lower() == version.strip().lower()]
+    kernels, _ = listing(chosen)
+    if len(kernels) == 1:
+        return chosen
+    _, everything = listing(findings)
+    if not kernels:
+        raise ValueError(f"no kernel component matches --component-id/--component-version; found:\n{everything}")
+    raise ValueError(f"{len(kernels)} kernel components match:\n{listing(chosen)[1]}")
+
+
 def mainline_version(tag):
     """v5.1-rc1 -> (5, 1); 4.19-rt -> (4, 19). None if unreadable."""
     m = re.match(r"^v?(\d+)\.(\d+)", tag or "")
@@ -251,17 +294,29 @@ def load_tracker(ref, local_dir):
     if local_dir:
         # The proof links in each reason name the tracker commit, so a local
         # checkout must be a git checkout whose HEAD is also on gitlab.com.
+        # Local edits to issues/ would make the linked commit show different
+        # evidence from what decided the run, so a modified tree is refused.
         try:
             sha = subprocess.run(["git", "-C", local_dir, "rev-parse", "HEAD"], capture_output=True,
                                  text=True, check=True).stdout.strip()
+            dirty = subprocess.run(["git", "-C", local_dir, "status", "--porcelain", "--", "issues"],
+                                   capture_output=True, text=True, check=True).stdout.strip()
         except (OSError, subprocess.CalledProcessError):
             die(f"--cip-sec-dir {local_dir} must be a git checkout of cip-kernel-sec "
                 "(its commit is linked in every reason)")
+        if dirty:
+            die(f"--cip-sec-dir {local_dir} has local changes under issues/; commit or discard them, "
+                "so the linked commit matches the files read")
         idir = os.path.join(local_dir, "issues")
-        for name in os.listdir(idir):
-            if name.startswith("CVE-") and name.endswith(".yml"):
-                with open(os.path.join(idir, name), encoding="utf-8") as fh:
-                    issues[name[:-4]] = parse_issue(fh.read())
+        try:
+            for name in os.listdir(idir):
+                if name.startswith("CVE-") and name.endswith(".yml"):
+                    with open(os.path.join(idir, name), encoding="utf-8") as fh:
+                        issues[name[:-4]] = parse_issue(fh.read())
+        except OSError as e:
+            die(f"can't read the tracker's issue files in {idir}: {e}")
+        if not issues:
+            die(f"no CVE-*.yml issue files in {idir}")
         return sha, issues
 
     sha = json.loads(http_get(f"{GITLAB_API}/repository/commits/{urllib.parse.quote(ref, safe='')}"))["id"]
@@ -387,9 +442,11 @@ def parse_args(argv):
     p.add_argument("--component-name", action="append",
                    help="Kernel component name, case-insensitive; repeatable "
                         f"(default: {', '.join(sorted(KERNEL_COMPONENT_NAMES))})")
-    p.add_argument("--component-version", action="append",
-                   help="Only the kernel component at this version; repeatable. Required when the "
-                        "project version holds more than one kernel component")
+    p.add_argument("--component-id",
+                   help="Only this kernel component (its ID, as listed when there is more than one). "
+                        "Required when the project version holds more than one kernel component")
+    p.add_argument("--component-version",
+                   help="Only the kernel component at this version, when that picks out exactly one")
     p.add_argument("--overwrite", action="store_true",
                    help="Also update findings that already have a VEX status (default: skip them)")
     p.add_argument("--ref", default="master", help="kernel-sec git ref to download (default master)")
@@ -421,7 +478,7 @@ def main(argv=None):
     if target is None:
         die(f"--cip-release {args.cip_release!r} has no cipN/stN release number")
     branch = args.branch or default_branch(args.cip_release)
-    if release_kind(args.cip_release) != branch_kind(branch):
+    if not comparable(release_kind(args.cip_release), branch_kind(branch)):
         die(f"--cip-release {args.cip_release} is a {release_kind(args.cip_release)} release but branch "
             f"{branch} carries {branch_kind(branch)} releases; their release numbers can't be compared")
     names = {n.strip().lower() for n in (args.component_name or KERNEL_COMPONENT_NAMES)}
@@ -436,25 +493,13 @@ def main(argv=None):
     except ApiError as e:
         die(str(e))
     if not findings:
-        die(f"no CVE findings on a component named {sorted(names)} in {args.project_version_id}")
-    # One --cip-release describes one kernel. If the version holds several
-    # kernel components, resolving all of them from it would be wrong.
-    kernels = {}
-    for f in findings:
-        comp = f.get("component") or {}
-        key = ((comp.get("name") or "").strip(), (comp.get("version") or "").strip())
-        kernels[key] = kernels.get(key, 0) + 1
-    if args.component_version:
-        wanted = {v.strip().lower() for v in args.component_version}
-        findings = [f for f in findings
-                    if ((f.get("component") or {}).get("version") or "").strip().lower() in wanted]
-        if not findings:
-            die(f"no kernel component at version {sorted(wanted)}; found: "
-                + ", ".join(f"{n} {v}" for n, v in sorted(kernels)))
-    elif len(kernels) > 1:
-        die("this version has more than one kernel component; choose the one that runs "
-            f"{args.cip_release} with --component-version:\n"
-            + "\n".join(f"  {n} {v}  ({c} findings)" for (n, v), c in sorted(kernels.items())))
+        print(f"No open CVE findings on a component named {sorted(names)} in {args.project_version_id}. "
+              "Nothing to do. (Check --component-name if the kernel component has another name.)")
+        return
+    try:
+        findings = pick_kernel(findings, args.component_version, args.component_id)
+    except ValueError as e:
+        die(f"{e}\nChoose the component that runs {args.cip_release} with --component-id.")
 
     rows, to_write, matches, counts = [], [], [], {}
     for f in findings:
@@ -527,11 +572,15 @@ def apply_batches(client, pvid, to_write):
     for i in range(0, len(to_write), WRITE_BATCH):
         batch = to_write[i:i + WRITE_BATCH]
         try:
-            results.update(client.bulk_status(pvid, batch))
+            got = client.bulk_status(pvid, batch)
         except ApiError as e:
             reason = "failed: " + str(e).splitlines()[0]
-            results.update({item["findingId"]: reason for item in batch})
-        print(f"  wrote {min(i + WRITE_BATCH, len(to_write))}/{len(to_write)}")
+            got = {item["findingId"]: reason for item in batch}
+        results.update(got)
+        failed = sum(1 for v in got.values() if not v.startswith("set to"))
+        done = min(i + WRITE_BATCH, len(to_write))
+        print(f"  batch {done}/{len(to_write)}: {len(batch) - failed} written"
+              + (f", {failed} FAILED" if failed else ""))
     return results
 
 
@@ -571,7 +620,58 @@ ignore:
     assert release_kind("v4.19.325-cip137") == branch_kind("cip/4.19") == "cip"
     assert release_kind("v4.19.325-cip137-rt51") == branch_kind("cip/4.19-rt") == "cip-rt"
     assert release_kind("v4.19-st5") == branch_kind("cip/4.19-st") == "st"
-    assert release_kind("v4.19.325-cip137") != branch_kind("cip/4.19-st")   # main refuses this pair
+    assert not comparable(release_kind("v4.19.325-cip137"), branch_kind("cip/4.19-st"))
+    assert not comparable(release_kind("v4.19-st5"), branch_kind("cip/4.19"))
+    assert comparable(release_kind("v4.19.325-cip137-rt51"), branch_kind("cip/4.19"))  # rt carries base fixes
+    assert not comparable(release_kind("v4.19.325-cip137"), branch_kind("cip/4.19-rt"))
+    assert evaluate(issue, "cip/4.19", (137, 51))[0] == "fixed"        # rt build, base branch tag cip119
+
+    # Kernel selection: components are told apart by ID, even with equal name and version.
+    def kf(cid, name="linux", version="4.19.325"):
+        return {"id": f"f-{cid}", "component": {"id": cid, "name": name, "version": version}}
+    one = [kf("k1"), kf("k1")]
+    assert pick_kernel(one) == one
+    twins = [kf("k1"), kf("k2")]
+    for bad in ((twins,), (twins, "4.19.325")):                       # same version: still ambiguous
+        try:
+            pick_kernel(*bad)
+            raise AssertionError("ambiguous kernels accepted")
+        except ValueError as e:
+            assert "id k1" in str(e) and "id k2" in str(e)
+    assert pick_kernel(twins, component_id="k2") == [twins[1]]
+    assert pick_kernel([kf("k1"), kf("k2", version="5.10.1")], "5.10.1") == [kf("k2", version="5.10.1")]
+    try:
+        pick_kernel(twins, component_id="nope")
+        raise AssertionError("unmatched --component-id accepted")
+    except ValueError as e:
+        assert "found:" in str(e) and "id k1" in str(e)
+
+    # --cip-sec-dir must be a clean git checkout with issue files.
+    with tempfile.TemporaryDirectory() as tmp:
+        def refused(path):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    load_tracker("master", path)
+            except SystemExit:
+                return True
+            return False
+        assert refused(tmp)                                              # not a git checkout
+        git = ["git", "-C", tmp, "-c", "user.email=t@example.test", "-c", "user.name=t"]
+        try:
+            subprocess.run(git + ["init", "-q"], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError):
+            print("note: git unavailable, --cip-sec-dir checks skipped")
+        else:
+            os.mkdir(os.path.join(tmp, "issues"))
+            with open(os.path.join(tmp, "issues", "CVE-2020-0001.yml"), "w", encoding="utf-8") as fh:
+                fh.write(sample)
+            subprocess.run(git + ["add", "-A"], check=True, capture_output=True)
+            subprocess.run(git + ["commit", "-qm", "t"], check=True, capture_output=True)
+            sha, loaded = load_tracker("master", tmp)
+            assert len(sha) == 40 and loaded["CVE-2020-0001"]["fixed-version"]["cip/4.19"] == ["v4.19.325-cip119"]
+            with open(os.path.join(tmp, "issues", "CVE-2020-0001.yml"), "a", encoding="utf-8") as fh:
+                fh.write("\n# edited\n")
+            assert refused(tmp)                                          # local edits under issues/
 
     assert evaluate(issue, "cip/4.19", (137, 0))[0] == "fixed"
     assert evaluate(issue, "cip/4.19", (119, 0))[0] == "fixed"        # fixed in exactly this release
@@ -614,7 +714,8 @@ ignore:
                                 {"findingId": ids[1], "success": False, "error": "not found"}]}
 
     items = [{"findingId": f"f{n}", "status": "RESOLVED"} for n in range(WRITE_BATCH + 3)]
-    got = apply_batches(FakeClient(), "pv", items)
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = apply_batches(FakeClient(), "pv", items)
     assert len(got) == len(items)
     assert got["f0"] == "set to RESOLVED"
     assert got["f1"] == "failed: not found"
