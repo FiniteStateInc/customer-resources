@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""
+Resolve Linux kernel CVE findings that the CIP project has already fixed.
+
+Civil Infrastructure Platform (CIP) kernels such as 4.19.325-cip137 keep the
+upstream version number while CIP backports security fixes into each cipN
+release. Vulnerability matching sees only the upstream 4.19.325, so CVEs that
+CIP fixed in cip119 still show as open on cip137.
+
+CIP publishes the fix status of every kernel CVE, per CIP branch, in its
+kernel-sec tracker (https://gitlab.com/cip-project/cip-kernel/cip-kernel-sec).
+Each issues/CVE-*.yml file lists `fixed-version` tags per branch, e.g.
+    fixed-version:
+      cip/4.19: [v4.19.325-cip119]
+This script downloads that tracker (pinned to one commit), walks the kernel CVE
+findings of a project version, and sets the VEX status of each CVE that CIP
+fixed at or before your release, with a reason naming the CIP release, fix
+commit and tracker file.
+
+Usage:
+    mark_cip_fixed.py --project-version-id <id> --cip-release v4.19.325-cip137
+    mark_cip_fixed.py ... --apply             # actually write the statuses
+
+Dry run by default: it prints a summary and writes a CSV of every decision.
+Auth: FS_TOKEN (or FINITE_STATE_AUTH_TOKEN), or --token. The domain defaults
+to app.finitestate.io; override with FINITE_STATE_DOMAIN or --domain.
+Python 3 standard library only.
+"""
+
+import argparse
+import csv
+import email.utils
+import datetime
+import io
+import json
+import os
+import re
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+GITLAB_PROJECT = "cip-project/cip-kernel/cip-kernel-sec"
+GITLAB_API = "https://gitlab.com/api/v4/projects/" + urllib.parse.quote(GITLAB_PROJECT, safe="")
+TRACKER_BLOB = "https://gitlab.com/" + GITLAB_PROJECT + "/-/blob/{sha}/issues/{cve}.yml"
+# Proof links: the CIP backport commit and release tag in CIP's own kernel repo,
+# and the upstream fix the backport cites ("commit <sha> upstream.").
+LINUX_CIP = "https://gitlab.com/cip-project/cip-kernel/linux-cip"
+CIP_COMMIT = LINUX_CIP + "/-/commit/{}"
+CIP_TAG = LINUX_CIP + "/-/tags/{}"
+MAINLINE_COMMIT = "https://git.kernel.org/linus/{}"
+
+TIMEOUT = 300
+RETRY_STATUSES = {409, 429, 500, 502, 503, 504}   # 409 = version busy (branching)
+MAX_RETRIES = 6
+PAGE_SIZE = 1000
+# The bulk status route caps a request at 500 items AND 100KB. A reason here is
+# ~500 bytes, up to ~1.6KB for the few 7-commit fixes, so 50 items stays under
+# the byte cap even if every item in a batch were one of those.
+WRITE_BATCH = 50
+UNTRIAGED = {None, "", "NO_STATUS", "NONE"}
+KERNEL_COMPONENT_NAMES = {"linux", "linux kernel", "linux_kernel", "kernel"}
+
+MATCH_COLUMNS = ["id", "cve", "component", "current_status", "new_status", "cip_fixed_in",
+                 "fix_commits", "cip_commit_urls", "cip_release_url", "mainline_fix_urls", "tracker_url",
+                 "reason"]
+CSV_COLUMNS = ["id", "cve", "component", "current_status", "decision", "cip_fixed_in",
+               "fix_commits", "detail"]
+
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+# --------------------------------------------------------------------------- #
+# CIP kernel-sec tracker
+# --------------------------------------------------------------------------- #
+
+def parse_issue(text):
+    """Pull the `fixed-by`, `fixed-version` and `ignore` mappings out of one
+    kernel-sec issue file.
+
+    The files are canonicalised by the tracker's own cleanup.py: top-level keys
+    at column 0, branch keys indented two spaces, values either a flow list
+    (`[a, b]`, possibly wrapped onto further-indented lines) or a scalar /
+    block scalar. Only those three mappings are needed, so this reads that
+    shape directly instead of requiring PyYAML.
+
+    Limitation: YAML anchors/aliases are not resolved. Checked against a full
+    YAML parser over all 23,350 files: one file uses them, on a Debian branch.
+    On a CIP branch an alias would read as an unparseable tag, so the CVE is
+    left unresolved rather than wrongly resolved.
+    """
+    wanted = {"fixed-by", "fixed-version", "ignore", "introduced-by", "introduced-version"}
+    out = {k: {} for k in wanted}
+    section = None
+    key = None
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" "):
+            top = line.split(":", 1)[0].strip()
+            section = top if top in wanted else None
+            key = None
+            continue
+        if section is None:
+            continue
+        m = re.match(r"^  (\S[^:]*):\s?(.*)$", line)
+        if m and not line.startswith("   "):
+            key = m.group(1).strip().strip("'\"")
+            out[section][key] = m.group(2)
+        elif key is not None:
+            out[section][key] += " " + line.strip()
+
+    def as_list(raw):
+        raw = raw.strip()
+        if raw.startswith("["):
+            raw = raw.strip("[]")
+        return [v.strip().strip("'\"") for v in raw.split(",") if v.strip()]
+
+    ignore = {}
+    for k, v in out["ignore"].items():
+        v = v.strip()
+        if v[:1] in ("|", ">"):        # block scalar indicator; text follows it
+            v = v[1:].lstrip("+-").strip()
+        ignore[k] = v.strip("'\"")
+    return {
+        "fixed-by": {k: as_list(v) for k, v in out["fixed-by"].items()},
+        "fixed-version": {k: as_list(v) for k, v in out["fixed-version"].items()},
+        "ignore": ignore,
+        "introduced-by": {k: as_list(v) for k, v in out["introduced-by"].items()},
+        "introduced-version": {k: as_list(v) for k, v in out["introduced-version"].items()},
+    }
+
+
+def release_number(tag):
+    """The CIP release counter in a tag: v4.19.325-cip119 -> 119,
+    v4.19.325-cip120-rt42 -> 120, v4.19-st3 -> 3. None if there isn't one."""
+    m = re.search(r"-(?:cip|st)(\d+)", tag or "")
+    return int(m.group(1)) if m else None
+
+
+def mainline_version(tag):
+    """v5.1-rc1 -> (5, 1); 4.19-rt -> (4, 19). None if unreadable."""
+    m = re.match(r"^v?(\d+)\.(\d+)", tag or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def default_branch(release):
+    """v4.19.325-cip137 -> cip/4.19, v4.19.325-cip137-rt51 -> cip/4.19-rt."""
+    m = re.match(r"^v?(\d+)\.(\d+)", release)
+    if not m:
+        die(f"can't read a kernel version from --cip-release {release!r}")
+    suffix = "-rt" if re.search(r"-rt\d+", release) else ""
+    return f"cip/{m.group(1)}.{m.group(2)}{suffix}"
+
+
+def evaluate(issue, branch, target):
+    """Decide one CVE. Returns (decision, fixed_in, commits, detail).
+
+    decision is one of:
+      fixed            CIP fixed it in a release <= target  -> will be resolved
+      fixed_later      fixed only in a release newer than target
+      fix_unreleased   fix commit recorded for the branch but no release tag yet
+      ignored_by_cip   CIP marks it as not relevant for the branch (reported only)
+      introduced_after_branch  the bug entered mainline after the branch's base
+                       version and no backport introduced it (reported only:
+                       a NOT_AFFECTED candidate, left for a human to confirm)
+      not_fixed        no fix recorded for the branch
+      not_tracked      no kernel-sec issue file for this CVE
+    """
+    if issue is None:
+        return "not_tracked", "", "", "No CIP kernel-sec entry for this CVE"
+    commits = [c for c in issue["fixed-by"].get(branch, []) if c != "never"]
+    tags = issue["fixed-version"].get(branch, [])
+    numbers = [release_number(t) for t in tags]
+    if tags and all(n is not None for n in numbers):
+        # A multi-commit fix lists one tag per commit; it is complete only once
+        # the LAST of them has shipped.
+        fixed_in = tags[numbers.index(max(numbers))]
+        if max(numbers) <= target:
+            return "fixed", fixed_in, " ".join(commits), ""
+        return "fixed_later", fixed_in, " ".join(commits), f"Fixed in {fixed_in}, newer than this build"
+    if commits:
+        return "fix_unreleased", "", " ".join(commits), "Fix commit recorded but not yet in a tagged CIP release"
+    base = mainline_version(branch.split("/", 1)[-1])
+    introduced = [mainline_version(t) for t in issue["introduced-version"].get("mainline", [])]
+    backported_in = [b for b in issue["introduced-by"] if b != "mainline"]
+    if base and introduced and all(v and v > base for v in introduced) and not backported_in:
+        tags = ", ".join(issue["introduced-version"]["mainline"])
+        return "introduced_after_branch", "", "", f"Introduced in mainline {tags}, after {base[0]}.{base[1]}"
+    note = issue["ignore"].get(branch) or issue["ignore"].get("all")
+    if note:
+        return "ignored_by_cip", "", "", " ".join(note.split())[:300]
+    return "not_fixed", "", "", "No CIP fix recorded for this branch"
+
+
+def http_get(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        return resp.read()
+
+
+def load_tracker(ref, local_dir):
+    """Return (sha, {CVE-ID: issue}). Downloads the issues/ tree at one pinned
+    commit, or reads a local checkout when --cip-sec-dir is given."""
+    issues = {}
+    if local_dir:
+        idir = os.path.join(local_dir, "issues")
+        for name in os.listdir(idir):
+            if name.startswith("CVE-") and name.endswith(".yml"):
+                with open(os.path.join(idir, name), encoding="utf-8") as fh:
+                    issues[name[:-4]] = parse_issue(fh.read())
+        return "local", issues
+
+    sha = json.loads(http_get(f"{GITLAB_API}/repository/commits/{urllib.parse.quote(ref, safe='')}"))["id"]
+    blob = http_get(f"{GITLAB_API}/repository/archive.tar.gz?sha={sha}&path=issues")
+    # Read members in memory: nothing from the archive touches the filesystem.
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+        for member in tar:
+            name = member.name.rsplit("/", 1)[-1]
+            if member.isfile() and name.startswith("CVE-") and name.endswith(".yml"):
+                issues[name[:-4]] = parse_issue(tar.extractfile(member).read().decode("utf-8"))
+    if not issues:
+        die("downloaded the CIP kernel-sec tracker but found no issue files")
+    return sha, issues
+
+
+# --------------------------------------------------------------------------- #
+# Finite State API
+# --------------------------------------------------------------------------- #
+
+def retry_after_seconds(header, fallback):
+    """Retry-After is either seconds or an HTTP date."""
+    if not header:
+        return fallback
+    try:
+        wait = float(header)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(header)
+        except (TypeError, ValueError):
+            return fallback
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        wait = (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    return max(1.0, min(wait, 300.0))
+
+
+class Client:
+    def __init__(self, domain, token):
+        domain = domain.strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+        self.base = f"https://{domain}/api/public/v0"
+        self.token = token
+
+    def request(self, method, path, params=None, body=None):
+        url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        for attempt in range(MAX_RETRIES + 1):
+            req = urllib.request.Request(url, data=data, method=method)
+            req.add_header("X-Authorization", self.token)
+            req.add_header("Accept", "application/json")
+            if data is not None:
+                req.add_header("Content-Type", "application/json")
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                    raw = resp.read()
+                    return json.loads(raw) if raw else None
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")[:1000]
+                if e.code in RETRY_STATUSES and attempt < MAX_RETRIES:
+                    wait = retry_after_seconds(e.headers.get("Retry-After"), min(2.0 ** attempt, 30.0))
+                    print(f"note: HTTP {e.code} on {method} {path}, retrying in {wait:.0f}s", file=sys.stderr)
+                    time.sleep(wait)
+                    continue
+                die(f"HTTP {e.code} for {method} {url}\n{detail}")
+            except urllib.error.URLError as e:
+                die(f"request failed for {method} {url}: {e.reason}")
+        die(f"gave up on {method} {url}")
+
+    def kernel_findings(self, pvid, names):
+        """Every CVE finding in the version whose component is the kernel."""
+        params = {
+            "filter": f"projectVersion=={pvid};category==CVE;component=ilike=*linux*",
+            "excluded": "false",
+            "includeComments": "false",
+            "includeAdditionalDetails": "false",
+            "limit": PAGE_SIZE,
+        }
+        offset = 0
+        while True:
+            page = self.request("GET", "/findings", dict(params, offset=offset))
+            if isinstance(page, dict):
+                page = page.get("items") or page.get("data") or []
+            for f in page:
+                comp = (f.get("component") or {}).get("name") or ""
+                if comp.strip().lower() in names:
+                    yield f
+            if len(page) < PAGE_SIZE:
+                return
+            offset += PAGE_SIZE
+
+    def bulk_status(self, pvid, items):
+        """PUT one batch. Each item names a finding by its unique id, so a CVE
+        shared with another component is never touched."""
+        resp = self.request("PUT", f"/findings/{pvid}/status/bulk", body={"findings": items})
+        failed = [r for r in (resp or {}).get("results", []) if not r.get("success")]
+        if failed:
+            die(f"{len(failed)} of {len(items)} status updates failed, first: {json.dumps(failed[0])}")
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--project-version-id", help="Project version to triage")
+    p.add_argument("--cip-release", help="The CIP release the device runs, e.g. v4.19.325-cip137")
+    p.add_argument("--branch", help="kernel-sec branch name (default: from --cip-release, e.g. cip/4.19)")
+    p.add_argument("--status", default="RESOLVED", choices=["RESOLVED", "RESOLVED_WITH_PEDIGREE"],
+                   help="VEX status to set on fixed CVEs (default RESOLVED)")
+    p.add_argument("--component-name", action="append",
+                   help="Kernel component name, case-insensitive; repeatable "
+                        f"(default: {', '.join(sorted(KERNEL_COMPONENT_NAMES))})")
+    p.add_argument("--overwrite", action="store_true",
+                   help="Also update findings that already have a VEX status (default: skip them)")
+    p.add_argument("--ref", default="master", help="kernel-sec git ref to download (default master)")
+    p.add_argument("--cip-sec-dir", help="Use a local cip-kernel-sec checkout instead of downloading")
+    p.add_argument("--csv", help="Decision report path (default cip-triage-<version id>.csv)")
+    p.add_argument("--export-matches", metavar="PATH",
+                   help="Also write a CSV of only the findings that match (would be / were resolved)")
+    p.add_argument("--apply", action="store_true", help="Write the statuses (default: dry run)")
+    p.add_argument("--domain", default=os.environ.get("FINITE_STATE_DOMAIN") or "app.finitestate.io",
+                   help="Finite State domain (default app.finitestate.io)")
+    p.add_argument("--token", default=os.environ.get("FS_TOKEN") or os.environ.get("FINITE_STATE_AUTH_TOKEN"))
+    p.add_argument("--self-check", action="store_true", help="Run the built-in tests and exit")
+    args = p.parse_args(argv)
+    if args.self_check:
+        return args
+    for flag in ("project_version_id", "cip_release", "token"):
+        if not getattr(args, flag):
+            die(f"--{flag.replace('_', '-')} is required (the token may come from FS_TOKEN)")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    if args.self_check:
+        self_check()
+        return
+
+    target = release_number(args.cip_release)
+    if target is None:
+        die(f"--cip-release {args.cip_release!r} has no cipN/stN release number")
+    branch = args.branch or default_branch(args.cip_release)
+    names = {n.strip().lower() for n in (args.component_name or KERNEL_COMPONENT_NAMES)}
+
+    sha, issues = load_tracker(args.ref, args.cip_sec_dir)
+    print(f"CIP kernel-sec: {len(issues)} CVE entries at {sha}")
+    print(f"Branch {branch}, this build is release {target} ({args.cip_release})")
+
+    client = Client(args.domain, args.token)
+    findings = list(client.kernel_findings(args.project_version_id, names))
+    if not findings:
+        die(f"no CVE findings on a component named {sorted(names)} in {args.project_version_id}")
+
+    rows, to_write, matches, counts = [], [], [], {}
+    for f in findings:
+        cve = f.get("findingId") or ""
+        status = f.get("status")
+        decision, fixed_in, commits, detail = evaluate(issues.get(cve), branch, target)
+        if decision == "fixed" and status not in UNTRIAGED and not args.overwrite:
+            decision, detail = "already_triaged", f"Already {status}; rerun with --overwrite to replace"
+        counts[decision] = counts.get(decision, 0) + 1
+        comp = f.get("component") or {}
+        rows.append({"id": f.get("id"), "cve": cve,
+                     "component": f"{comp.get('name', '')} {comp.get('version', '')}".strip(),
+                     "current_status": status or "", "decision": decision, "cip_fixed_in": fixed_in,
+                     "fix_commits": commits, "detail": detail})
+        if decision == "fixed":
+            proof = {
+                "cip_commit_urls": " ".join(CIP_COMMIT.format(c) for c in commits.split()),
+                "cip_release_url": CIP_TAG.format(fixed_in),
+                "mainline_fix_urls": " ".join(MAINLINE_COMMIT.format(c)
+                                              for c in issues[cve]["fixed-by"].get("mainline", [])),
+                "tracker_url": TRACKER_BLOB.format(sha=sha, cve=cve),
+            }
+            upstream = f" (upstream fix {proof['mainline_fix_urls']})" if proof["mainline_fix_urls"] else ""
+            reason = (f"Fixed by CIP backport in {fixed_in} ({branch}); this build runs {args.cip_release}. "
+                      f"CIP fix: {proof['cip_commit_urls'] or 'n/a'}{upstream}. "
+                      f"Release: {proof['cip_release_url']}. Source: CIP kernel-sec {proof['tracker_url']}")
+            to_write.append({"findingId": f["id"], "status": args.status, "reason": reason})
+            matches.append({**rows[-1], **proof, "new_status": args.status, "reason": reason})
+
+    out = args.csv or f"cip-triage-{args.project_version_id}.csv"
+    with open(out, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        writer.writerows(sorted(rows, key=lambda r: (r["decision"], r["cve"])))
+
+    print(f"\n{len(findings)} kernel CVE findings:")
+    for decision in sorted(counts, key=lambda d: -counts[d]):
+        print(f"  {decision:16} {counts[decision]}")
+    print(f"Report: {out}")
+    if args.export_matches:
+        with open(args.export_matches, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=MATCH_COLUMNS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(sorted(matches, key=lambda r: r["cve"]))
+        print(f"Matches: {args.export_matches} ({len(matches)} findings)")
+
+    if not args.apply:
+        print(f"\nDry run: {len(to_write)} findings would be set to {args.status}. Rerun with --apply to write.")
+        return
+    for i in range(0, len(to_write), WRITE_BATCH):
+        client.bulk_status(args.project_version_id, to_write[i:i + WRITE_BATCH])
+        print(f"  wrote {min(i + WRITE_BATCH, len(to_write))}/{len(to_write)}")
+    print(f"Done: {len(to_write)} findings set to {args.status}.")
+
+
+def self_check():
+    sample = """description: 'net: sched: example'
+comments:
+  cip/cip-kernel-sec: |-
+    Fixed in v6.14-rc1.
+fixed-by:
+  cip/4.19: [010df7e345cc0b7b6c7e933672ab197911b0c559]
+  cip/4.19-st: [aaaa, bbbb,
+    cccc]
+  mainline: [bc50835e83f60f56e9bec2b392fb5544f250fb6f]
+fixed-version:
+  cip/4.19: [v4.19.325-cip119]
+  cip/4.19-rt: [v4.19.325-cip120-rt42]
+  cip/4.19-st: [v4.19-st3, v4.19-st5]
+ignore:
+  cip/4.4: |-
+    Driver not used by CIP
+    members.
+"""
+    issue = parse_issue(sample)
+    assert issue["fixed-by"]["cip/4.19"] == ["010df7e345cc0b7b6c7e933672ab197911b0c559"]
+    assert issue["fixed-by"]["cip/4.19-st"] == ["aaaa", "bbbb", "cccc"], issue["fixed-by"]
+    assert issue["fixed-version"]["cip/4.19-rt"] == ["v4.19.325-cip120-rt42"]
+    assert "cip/cip-kernel-sec" not in issue["fixed-by"]           # comments section ignored
+    assert issue["ignore"]["cip/4.4"].startswith("Driver not used")
+
+    assert release_number("v4.19.325-cip119") == 119
+    assert release_number("v4.19.325-cip120-rt42") == 120
+    assert release_number("v4.19-st3") == 3
+    assert default_branch("v4.19.325-cip137") == "cip/4.19"
+    assert default_branch("4.19.325-cip137-rt51") == "cip/4.19-rt"
+
+    assert evaluate(issue, "cip/4.19", 137)[0] == "fixed"
+    assert evaluate(issue, "cip/4.19", 119)[0] == "fixed"             # fixed in exactly this release
+    assert evaluate(issue, "cip/4.19", 118)[0] == "fixed_later"
+    assert evaluate(issue, "cip/4.19-st", 4)[0] == "fixed_later"      # needs the LAST tag (st5)
+    assert evaluate(issue, "cip/4.19-st", 5)[1] == "v4.19-st5"
+    assert evaluate(issue, "cip/4.4", 99)[0] == "ignored_by_cip"
+    assert evaluate(issue, "cip/5.10", 99)[0] == "not_fixed"
+    assert evaluate(None, "cip/4.19", 137)[0] == "not_tracked"
+    unreleased = parse_issue("fixed-by:\n  cip/6.1: [deadbeef]\n")
+    assert evaluate(unreleased, "cip/6.1", 50)[0] == "fix_unreleased"
+    never = parse_issue("fixed-by:\n  cip/6.1: [never]\n")
+    assert evaluate(never, "cip/6.1", 50)[0] == "not_fixed"
+    late = parse_issue("introduced-version:\n  mainline: [v5.1-rc1]\n")
+    assert evaluate(late, "cip/4.19", 137)[0] == "introduced_after_branch"
+    assert evaluate(late, "cip/5.10", 99)[0] == "not_fixed"
+    backport = parse_issue("introduced-by:\n  mainline: [aa]\n  cip/4.19: [bb]\n"
+                           "introduced-version:\n  mainline: [v5.1-rc1]\n")
+    assert evaluate(backport, "cip/4.19", 137)[0] == "not_fixed"     # bug backported into the branch
+    assert evaluate(parse_issue("introduced-version:\n  mainline: [v4.19-rc1]\n"), "cip/4.19", 1)[0] == "not_fixed"
+    print("self-check passed")
+
+
+if __name__ == "__main__":
+    main()
