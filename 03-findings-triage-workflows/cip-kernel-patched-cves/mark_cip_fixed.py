@@ -191,20 +191,25 @@ def pick_kernel(findings, version=None, component_id=None):
     def comp(f):
         return f.get("component") or {}
 
+    def cid(f):
+        return None if comp(f).get("id") is None else str(comp(f)["id"])
+
     def ident(f):
         c = comp(f)
-        return str(c["id"]) if c.get("id") is not None else f"{c.get('name', '')} {c.get('version', '')}"
+        return cid(f) or f"{c.get('name', '')} {c.get('version', '')}"
 
     def listing(fs):
         kernels = {}
         for f in fs:
             kernels.setdefault(ident(f), [comp(f), 0])[1] += 1
-        return kernels, "\n".join(f"  id {k}: {c.get('name', '')} {c.get('version', '')} ({n} findings)"
-                                  for k, (c, n) in sorted(kernels.items()))
+        return kernels, "\n".join(
+            ("  id " + str(c["id"]) if c.get("id") is not None else "  (no component id)")
+            + f": {c.get('name', '')} {c.get('version', '')} ({n} findings)"
+            for k, (c, n) in sorted(kernels.items()))
 
     chosen = findings
     if component_id:
-        chosen = [f for f in chosen if str(comp(f).get("id")) == component_id.strip()]
+        chosen = [f for f in chosen if cid(f) == component_id.strip()]
     if version:
         chosen = [f for f in chosen if (comp(f).get("version") or "").strip().lower() == version.strip().lower()]
     kernels, _ = listing(chosen)
@@ -524,7 +529,8 @@ def main(argv=None):
     try:
         findings = pick_kernel(findings, args.component_version, args.component_id)
     except ValueError as e:
-        die(f"{e}\nChoose the component that runs {args.cip_release} with --component-id.")
+        die(f"{e}\nChoose the component that runs {args.cip_release} with --component-id "
+            "(or --component-version, for a component listed without an id).")
 
     rows, to_write, matches, counts = [], [], [], {}
     for f in findings:
@@ -668,6 +674,13 @@ ignore:
     assert pick_kernel(twins, component_id="k2") == [twins[1]]
     numeric = [{"component": {"id": 7, "name": "linux"}}, {"component": {"id": 8, "name": "linux"}}]
     assert pick_kernel(numeric, component_id="8") == [numeric[1]]   # ids compared as text
+    no_ids = [kf(None), kf(None, version="5.10.1")]
+    try:
+        pick_kernel(no_ids, component_id="None")                    # a missing id never matches
+        raise AssertionError("missing component id matched")
+    except ValueError as e:
+        assert "(no component id): linux 4.19.325" in str(e) and "id None" not in str(e)
+    assert pick_kernel(no_ids, "5.10.1") == [no_ids[1]]
     assert pick_kernel([kf("k1"), kf("k2", version="5.10.1")], "5.10.1") == [kf("k2", version="5.10.1")]
     try:
         pick_kernel(twins, component_id="nope")

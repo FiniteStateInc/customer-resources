@@ -80,3 +80,4 @@ Findings are updated by their unique finding ID, so a CVE that also affects anot
 - Only the CIP release number is compared. The answer is only as current as the tracker, which CIP updates continuously; rerun after new CIP releases or tracker updates.
 - `ignored_by_cip` and `introduced_after_branch` are reported, never written: they depend on your kernel configuration and should be confirmed by someone who knows the build.
 - Only `--project-version-id` is supported; take the ID from the version's URL.
+- A kernel carrying both counters, such as `4.19.325-cip137-st21`, is checked against `cip/4.19` only. A CVE that CIP recorded as fixed only on the `cip/4.19-st` branch is reported `not_fixed` and left open: never wrongly resolved, but not resolved either.
