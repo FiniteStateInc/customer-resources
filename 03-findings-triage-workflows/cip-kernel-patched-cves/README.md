@@ -41,16 +41,17 @@ python3 mark_cip_fixed.py --project-version-id <id> --cip-release v4.19.325-cip1
 python3 mark_cip_fixed.py --project-version-id <id> --cip-release v4.19.325-cip137 --apply
 ```
 
-`--cip-release` is the CIP tag your kernel was built from. The kernel banner shows it: `4.19.325-cip137-st21` is `v4.19.325-cip137` (the cip137 tree carries both the `-cip137` and `-st21` version suffixes). A real-time kernel (`-cip137-rt51`) maps to the `cip/4.19-rt` branch automatically.
+`--cip-release` is the CIP tag your kernel was built from. The kernel banner shows it: `4.19.325-cip137-st21` is `v4.19.325-cip137` (the cip137 tree carries both the `-cip137` and `-st21` version suffixes). A real-time kernel (`-cip137-rt51`) maps to the `cip/4.19-rt` branch and an ST release (`v4.19-st5`) to `cip/4.19-st` automatically. On the `-rt` branch the rt counter is compared too, so a fix in `cip137-rt52` is not applied to a `cip137-rt51` build. The script refuses a `--branch` whose releases are of a different kind from `--cip-release` (for example a `cipN` release with `cip/4.19-st`), because their release numbers are unrelated.
 
 | Option | Default | Purpose |
 |---|---|---|
 | `--branch` | from `--cip-release` | kernel-sec branch, e.g. `cip/4.19`, `cip/5.10-rt` |
 | `--status` | `RESOLVED` | or `RESOLVED_WITH_PEDIGREE` (CycloneDX: fixed, with commit history as evidence) |
 | `--component-name` | `linux`, `linux kernel`, `linux_kernel`, `kernel` | kernel component name(s), case-insensitive, repeatable |
+| `--component-version` | all | only the kernel component at this version, repeatable. Required when the project version holds more than one kernel component: the script stops and lists them, because one `--cip-release` describes one kernel |
 | `--overwrite` | off | also update findings that already have a VEX status |
 | `--ref` | `master` | tracker git ref to use |
-| `--cip-sec-dir` | download | use a local checkout of the tracker instead |
+| `--cip-sec-dir` | download | use a local git checkout of the tracker instead; its commit is the one linked in each reason |
 | `--csv` | `cip-triage-<id>.csv` | decision report path |
 | `--export-matches PATH` | off | also write a CSV of only the matching findings (finding ID, CVE, CIP release that fixed it, and proof links: `cip_commit_urls`, `cip_release_url`, `mainline_fix_urls`, `tracker_url`, plus the reason that will be written) |
 | `--self-check` | | run the built-in tests and exit |
@@ -64,13 +65,14 @@ Every kernel CVE finding gets one decision in the CSV. Only `fixed` is written.
 | `fixed` | CIP fixed it in a release at or before yours. **Resolved.** |
 | `fixed_later` | Fixed only in a newer CIP release: upgrading fixes it |
 | `fix_unreleased` | A fix commit is recorded but not yet in a tagged release |
+| `unreadable_tag` | The tracker lists a release tag for the branch that has no release number the script can read; check it by hand |
 | `introduced_after_branch` | The bug entered mainline after your branch's base version (e.g. 5.1 for a 4.19 kernel) and no backport brought it in. A candidate for `NOT_AFFECTED`; review before marking |
 | `ignored_by_cip` | CIP marks it as not relevant to the branch; the reason is in the CSV. Not proof for your kernel configuration |
 | `not_fixed` | CIP has no fix for the branch: genuinely open |
 | `not_tracked` | No tracker entry for this CVE |
 | `already_triaged` | Would be resolved, but the finding already has a status (use `--overwrite`) |
 
-Findings are updated by their unique finding ID, so a CVE that also affects another component is never touched. Writes go through the bulk status endpoint in batches of 100, retrying on 409/429/5xx.
+Findings are updated by their unique finding ID, so a CVE that also affects another component is never touched. Writes go through the bulk status endpoint in batches of 50, retrying on 409/429/5xx. With `--apply`, every batch is attempted and the CSV's `result` column records each finding's outcome (`set to RESOLVED`, or `failed: <reason>`); the script exits 1 if any failed. A rerun retries only the failures, because findings already resolved are skipped as `already_triaged`.
 
 ## Limitations
 

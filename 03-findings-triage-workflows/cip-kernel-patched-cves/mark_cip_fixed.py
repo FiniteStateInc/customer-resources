@@ -35,6 +35,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tarfile
 import time
@@ -67,12 +68,16 @@ MATCH_COLUMNS = ["id", "cve", "component", "current_status", "new_status", "cip_
                  "fix_commits", "cip_commit_urls", "cip_release_url", "mainline_fix_urls", "tracker_url",
                  "reason"]
 CSV_COLUMNS = ["id", "cve", "component", "current_status", "decision", "cip_fixed_in",
-               "fix_commits", "detail"]
+               "fix_commits", "detail", "result"]
 
 
 def die(msg):
     print(f"error: {msg}", file=sys.stderr)
     sys.exit(1)
+
+
+class ApiError(Exception):
+    pass
 
 
 # --------------------------------------------------------------------------- #
@@ -137,10 +142,27 @@ def parse_issue(text):
 
 
 def release_number(tag):
-    """The CIP release counter in a tag: v4.19.325-cip119 -> 119,
-    v4.19.325-cip120-rt42 -> 120, v4.19-st3 -> 3. None if there isn't one."""
-    m = re.search(r"-(?:cip|st)(\d+)", tag or "")
-    return int(m.group(1)) if m else None
+    """The CIP release counters in a tag, as a comparable tuple:
+    v4.19.325-cip119 -> (119, 0), v4.19.325-cip120-rt42 -> (120, 42),
+    v4.19-st3 -> (3, 0). None if there isn't one. On an -rt branch the rt
+    counter orders releases that share a cip number."""
+    m = re.search(r"-(?:cip|st)(\d+)(?:-rt(\d+))?", tag or "")
+    return (int(m.group(1)), int(m.group(2) or 0)) if m else None
+
+
+def release_kind(tag):
+    """'st' for an ST release, 'cip' for a cipN release, plus '-rt' when real-time:
+    v4.19.325-cip137-rt51 -> 'cip-rt'. The counters of different kinds are
+    unrelated, so a release is only compared against tags of its own kind."""
+    m = re.search(r"-(cip|st)\d+(-rt)?\d*", tag or "")
+    return (m.group(1) + ("-rt" if m.group(2) else "")) if m else None
+
+
+def branch_kind(branch):
+    """cip/4.19 -> 'cip', cip/4.19-rt -> 'cip-rt', cip/4.19-st -> 'st'."""
+    if branch.endswith("-st"):
+        return "st"
+    return "cip-rt" if branch.endswith("-rt") else "cip"
 
 
 def mainline_version(tag):
@@ -150,11 +172,12 @@ def mainline_version(tag):
 
 
 def default_branch(release):
-    """v4.19.325-cip137 -> cip/4.19, v4.19.325-cip137-rt51 -> cip/4.19-rt."""
+    """v4.19.325-cip137 -> cip/4.19, v4.19.325-cip137-rt51 -> cip/4.19-rt,
+    v4.19-st5 -> cip/4.19-st."""
     m = re.match(r"^v?(\d+)\.(\d+)", release)
     if not m:
         die(f"can't read a kernel version from --cip-release {release!r}")
-    suffix = "-rt" if re.search(r"-rt\d+", release) else ""
+    suffix = {"st": "-st", "cip-rt": "-rt"}.get(release_kind(release), "")
     return f"cip/{m.group(1)}.{m.group(2)}{suffix}"
 
 
@@ -165,6 +188,8 @@ def evaluate(issue, branch, target):
       fixed            CIP fixed it in a release <= target  -> will be resolved
       fixed_later      fixed only in a release newer than target
       fix_unreleased   fix commit recorded for the branch but no release tag yet
+      unreadable_tag   a fixed-version tag for the branch has no release number
+                       this script can read (reported only)
       ignored_by_cip   CIP marks it as not relevant for the branch (reported only)
       introduced_after_branch  the bug entered mainline after the branch's base
                        version and no backport introduced it (reported only:
@@ -177,7 +202,10 @@ def evaluate(issue, branch, target):
     commits = [c for c in issue["fixed-by"].get(branch, []) if c != "never"]
     tags = issue["fixed-version"].get(branch, [])
     numbers = [release_number(t) for t in tags]
-    if tags and all(n is not None for n in numbers):
+    unreadable = [t for t, n in zip(tags, numbers) if n is None]
+    if unreadable:
+        return "unreadable_tag", "", " ".join(commits), f"Can't read a release number from {', '.join(unreadable)}"
+    if tags:
         # A multi-commit fix lists one tag per commit; it is complete only once
         # the LAST of them has shipped.
         fixed_in = tags[numbers.index(max(numbers))]
@@ -198,10 +226,22 @@ def evaluate(issue, branch, target):
     return "not_fixed", "", "", "No CIP fix recorded for this branch"
 
 
-def http_get(url, headers=None):
-    req = urllib.request.Request(url, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return resp.read()
+def http_get(url, attempts=4):
+    """GET from GitLab, retrying network errors and 429/5xx with backoff."""
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url), timeout=TIMEOUT) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as e:
+            if e.code not in RETRY_STATUSES or attempt == attempts - 1:
+                die(f"HTTP {e.code} for GET {url}")
+            wait = retry_after_seconds(e.headers.get("Retry-After"), 2.0 ** (attempt + 1))
+        except urllib.error.URLError as e:
+            if attempt == attempts - 1:
+                die(f"request failed for GET {url}: {e.reason}")
+            wait = 2.0 ** (attempt + 1)
+        print(f"note: GitLab request failed, retrying in {wait:.0f}s", file=sys.stderr)
+        time.sleep(wait)
 
 
 def load_tracker(ref, local_dir):
@@ -209,12 +249,20 @@ def load_tracker(ref, local_dir):
     commit, or reads a local checkout when --cip-sec-dir is given."""
     issues = {}
     if local_dir:
+        # The proof links in each reason name the tracker commit, so a local
+        # checkout must be a git checkout whose HEAD is also on gitlab.com.
+        try:
+            sha = subprocess.run(["git", "-C", local_dir, "rev-parse", "HEAD"], capture_output=True,
+                                 text=True, check=True).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            die(f"--cip-sec-dir {local_dir} must be a git checkout of cip-kernel-sec "
+                "(its commit is linked in every reason)")
         idir = os.path.join(local_dir, "issues")
         for name in os.listdir(idir):
             if name.startswith("CVE-") and name.endswith(".yml"):
                 with open(os.path.join(idir, name), encoding="utf-8") as fh:
                     issues[name[:-4]] = parse_issue(fh.read())
-        return "local", issues
+        return sha, issues
 
     sha = json.loads(http_get(f"{GITLAB_API}/repository/commits/{urllib.parse.quote(ref, safe='')}"))["id"]
     blob = http_get(f"{GITLAB_API}/repository/archive.tar.gz?sha={sha}&path=issues")
@@ -276,15 +324,17 @@ class Client:
                     print(f"note: HTTP {e.code} on {method} {path}, retrying in {wait:.0f}s", file=sys.stderr)
                     time.sleep(wait)
                     continue
-                die(f"HTTP {e.code} for {method} {url}\n{detail}")
+                raise ApiError(f"HTTP {e.code} for {method} {url}\n{detail}")
             except urllib.error.URLError as e:
-                die(f"request failed for {method} {url}: {e.reason}")
-        die(f"gave up on {method} {url}")
+                raise ApiError(f"request failed for {method} {url}: {e.reason}")
+        raise ApiError(f"gave up on {method} {url}")
 
     def kernel_findings(self, pvid, names):
-        """Every CVE finding in the version whose component is the kernel."""
+        """Every CVE finding in the version whose component is the kernel.
+        Component names are matched here, not in the API filter, so a name
+        such as `kernel` is found as well as `linux`."""
         params = {
-            "filter": f"projectVersion=={pvid};category==CVE;component=ilike=*linux*",
+            "filter": f"projectVersion=={pvid};category==CVE",
             "excluded": "false",
             "includeComments": "false",
             "includeAdditionalDetails": "false",
@@ -294,7 +344,8 @@ class Client:
         while True:
             page = self.request("GET", "/findings", dict(params, offset=offset))
             if isinstance(page, dict):
-                page = page.get("items") or page.get("data") or []
+                page = page.get("items") or page.get("data")
+            page = page or []
             for f in page:
                 comp = (f.get("component") or {}).get("name") or ""
                 if comp.strip().lower() in names:
@@ -304,12 +355,22 @@ class Client:
             offset += PAGE_SIZE
 
     def bulk_status(self, pvid, items):
-        """PUT one batch. Each item names a finding by its unique id, so a CVE
-        shared with another component is never touched."""
+        """PUT one batch and return {finding id: result} for each item. Each item
+        names a finding by its unique id, so a CVE shared with another component
+        is never touched. The route answers 200 for a partly applied batch, so
+        the per-item results are what say whether each write landed."""
         resp = self.request("PUT", f"/findings/{pvid}/status/bulk", body={"findings": items})
-        failed = [r for r in (resp or {}).get("results", []) if not r.get("success")]
-        if failed:
-            die(f"{len(failed)} of {len(items)} status updates failed, first: {json.dumps(failed[0])}")
+        results = {r.get("findingId"): r for r in (resp or {}).get("results", [])}
+        out = {}
+        for item in items:
+            r = results.get(item["findingId"])
+            if r is None:
+                out[item["findingId"]] = "failed: no result returned for this finding"
+            elif r.get("success"):
+                out[item["findingId"]] = f"set to {item['status']}"
+            else:
+                out[item["findingId"]] = f"failed: {r.get('error') or 'unknown error'}"
+        return out
 
 
 # --------------------------------------------------------------------------- #
@@ -326,6 +387,9 @@ def parse_args(argv):
     p.add_argument("--component-name", action="append",
                    help="Kernel component name, case-insensitive; repeatable "
                         f"(default: {', '.join(sorted(KERNEL_COMPONENT_NAMES))})")
+    p.add_argument("--component-version", action="append",
+                   help="Only the kernel component at this version; repeatable. Required when the "
+                        "project version holds more than one kernel component")
     p.add_argument("--overwrite", action="store_true",
                    help="Also update findings that already have a VEX status (default: skip them)")
     p.add_argument("--ref", default="master", help="kernel-sec git ref to download (default master)")
@@ -357,16 +421,40 @@ def main(argv=None):
     if target is None:
         die(f"--cip-release {args.cip_release!r} has no cipN/stN release number")
     branch = args.branch or default_branch(args.cip_release)
+    if release_kind(args.cip_release) != branch_kind(branch):
+        die(f"--cip-release {args.cip_release} is a {release_kind(args.cip_release)} release but branch "
+            f"{branch} carries {branch_kind(branch)} releases; their release numbers can't be compared")
     names = {n.strip().lower() for n in (args.component_name or KERNEL_COMPONENT_NAMES)}
 
     sha, issues = load_tracker(args.ref, args.cip_sec_dir)
     print(f"CIP kernel-sec: {len(issues)} CVE entries at {sha}")
-    print(f"Branch {branch}, this build is release {target} ({args.cip_release})")
+    print(f"Branch {branch}, this build is {args.cip_release}")
 
     client = Client(args.domain, args.token)
-    findings = list(client.kernel_findings(args.project_version_id, names))
+    try:
+        findings = list(client.kernel_findings(args.project_version_id, names))
+    except ApiError as e:
+        die(str(e))
     if not findings:
         die(f"no CVE findings on a component named {sorted(names)} in {args.project_version_id}")
+    # One --cip-release describes one kernel. If the version holds several
+    # kernel components, resolving all of them from it would be wrong.
+    kernels = {}
+    for f in findings:
+        comp = f.get("component") or {}
+        key = ((comp.get("name") or "").strip(), (comp.get("version") or "").strip())
+        kernels[key] = kernels.get(key, 0) + 1
+    if args.component_version:
+        wanted = {v.strip().lower() for v in args.component_version}
+        findings = [f for f in findings
+                    if ((f.get("component") or {}).get("version") or "").strip().lower() in wanted]
+        if not findings:
+            die(f"no kernel component at version {sorted(wanted)}; found: "
+                + ", ".join(f"{n} {v}" for n, v in sorted(kernels)))
+    elif len(kernels) > 1:
+        die("this version has more than one kernel component; choose the one that runs "
+            f"{args.cip_release} with --component-version:\n"
+            + "\n".join(f"  {n} {v}  ({c} findings)" for (n, v), c in sorted(kernels.items())))
 
     rows, to_write, matches, counts = [], [], [], {}
     for f in findings:
@@ -380,7 +468,7 @@ def main(argv=None):
         rows.append({"id": f.get("id"), "cve": cve,
                      "component": f"{comp.get('name', '')} {comp.get('version', '')}".strip(),
                      "current_status": status or "", "decision": decision, "cip_fixed_in": fixed_in,
-                     "fix_commits": commits, "detail": detail})
+                     "fix_commits": commits, "detail": detail, "result": ""})
         if decision == "fixed":
             proof = {
                 "cip_commit_urls": " ".join(CIP_COMMIT.format(c) for c in commits.split()),
@@ -397,11 +485,14 @@ def main(argv=None):
             matches.append({**rows[-1], **proof, "new_status": args.status, "reason": reason})
 
     out = args.csv or f"cip-triage-{args.project_version_id}.csv"
-    with open(out, "w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
-        writer.writeheader()
-        writer.writerows(sorted(rows, key=lambda r: (r["decision"], r["cve"])))
 
+    def write_report():
+        with open(out, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+            writer.writeheader()
+            writer.writerows(sorted(rows, key=lambda r: (r["decision"], r["cve"])))
+
+    write_report()
     print(f"\n{len(findings)} kernel CVE findings:")
     for decision in sorted(counts, key=lambda d: -counts[d]):
         print(f"  {decision:16} {counts[decision]}")
@@ -416,10 +507,32 @@ def main(argv=None):
     if not args.apply:
         print(f"\nDry run: {len(to_write)} findings would be set to {args.status}. Rerun with --apply to write.")
         return
+    # Every batch is attempted, and every finding's outcome goes into the
+    # report's result column, so a partial run shows exactly what was written.
+    results = apply_batches(client, args.project_version_id, to_write)
+    for r in rows:
+        if r["id"] in results:
+            r["result"] = results[r["id"]]
+    write_report()
+    failed = sum(1 for v in results.values() if not v.startswith("set to"))
+    print(f"Done: {len(to_write) - failed} of {len(to_write)} findings set to {args.status}. Results in {out}")
+    if failed:
+        die(f"{failed} updates failed; see the result column in {out}, then rerun to retry them")
+
+
+def apply_batches(client, pvid, to_write):
+    """Write in batches; return {finding id: result}. A failed batch is
+    recorded against each of its findings and the next batch still runs."""
+    results = {}
     for i in range(0, len(to_write), WRITE_BATCH):
-        client.bulk_status(args.project_version_id, to_write[i:i + WRITE_BATCH])
+        batch = to_write[i:i + WRITE_BATCH]
+        try:
+            results.update(client.bulk_status(pvid, batch))
+        except ApiError as e:
+            reason = "failed: " + str(e).splitlines()[0]
+            results.update({item["findingId"]: reason for item in batch})
         print(f"  wrote {min(i + WRITE_BATCH, len(to_write))}/{len(to_write)}")
-    print(f"Done: {len(to_write)} findings set to {args.status}.")
+    return results
 
 
 def self_check():
@@ -448,31 +561,65 @@ ignore:
     assert "cip/cip-kernel-sec" not in issue["fixed-by"]           # comments section ignored
     assert issue["ignore"]["cip/4.4"].startswith("Driver not used")
 
-    assert release_number("v4.19.325-cip119") == 119
-    assert release_number("v4.19.325-cip120-rt42") == 120
-    assert release_number("v4.19-st3") == 3
+    assert release_number("v4.19.325-cip119") == (119, 0)
+    assert release_number("v4.19.325-cip120-rt42") == (120, 42)
+    assert release_number("v4.19-st3") == (3, 0)
+    assert release_number("v4.19.325") is None
     assert default_branch("v4.19.325-cip137") == "cip/4.19"
     assert default_branch("4.19.325-cip137-rt51") == "cip/4.19-rt"
+    assert default_branch("v4.19-st5") == "cip/4.19-st"
+    assert release_kind("v4.19.325-cip137") == branch_kind("cip/4.19") == "cip"
+    assert release_kind("v4.19.325-cip137-rt51") == branch_kind("cip/4.19-rt") == "cip-rt"
+    assert release_kind("v4.19-st5") == branch_kind("cip/4.19-st") == "st"
+    assert release_kind("v4.19.325-cip137") != branch_kind("cip/4.19-st")   # main refuses this pair
 
-    assert evaluate(issue, "cip/4.19", 137)[0] == "fixed"
-    assert evaluate(issue, "cip/4.19", 119)[0] == "fixed"             # fixed in exactly this release
-    assert evaluate(issue, "cip/4.19", 118)[0] == "fixed_later"
-    assert evaluate(issue, "cip/4.19-st", 4)[0] == "fixed_later"      # needs the LAST tag (st5)
-    assert evaluate(issue, "cip/4.19-st", 5)[1] == "v4.19-st5"
-    assert evaluate(issue, "cip/4.4", 99)[0] == "ignored_by_cip"
-    assert evaluate(issue, "cip/5.10", 99)[0] == "not_fixed"
-    assert evaluate(None, "cip/4.19", 137)[0] == "not_tracked"
+    assert evaluate(issue, "cip/4.19", (137, 0))[0] == "fixed"
+    assert evaluate(issue, "cip/4.19", (119, 0))[0] == "fixed"        # fixed in exactly this release
+    assert evaluate(issue, "cip/4.19", (118, 0))[0] == "fixed_later"
+    assert evaluate(issue, "cip/4.19-st", (4, 0))[0] == "fixed_later"  # needs the LAST tag (st5)
+    assert evaluate(issue, "cip/4.19-st", (5, 0))[1] == "v4.19-st5"
+    assert evaluate(issue, "cip/4.19-rt", (120, 42))[0] == "fixed"
+    assert evaluate(issue, "cip/4.19-rt", (120, 41))[0] == "fixed_later"  # same cip number, older rt
+    assert evaluate(issue, "cip/4.19-rt", (121, 1))[0] == "fixed"
+    assert evaluate(issue, "cip/4.4", (99, 0))[0] == "ignored_by_cip"
+    assert evaluate(issue, "cip/5.10", (99, 0))[0] == "not_fixed"
+    assert evaluate(None, "cip/4.19", (137, 0))[0] == "not_tracked"
     unreleased = parse_issue("fixed-by:\n  cip/6.1: [deadbeef]\n")
-    assert evaluate(unreleased, "cip/6.1", 50)[0] == "fix_unreleased"
+    assert evaluate(unreleased, "cip/6.1", (50, 0))[0] == "fix_unreleased"
+    odd = parse_issue("fixed-by:\n  cip/6.1: [deadbeef]\nfixed-version:\n  cip/6.1: [v6.1.5-cip3, '*alias']\n")
+    assert evaluate(odd, "cip/6.1", (50, 0))[0] == "unreadable_tag"
     never = parse_issue("fixed-by:\n  cip/6.1: [never]\n")
-    assert evaluate(never, "cip/6.1", 50)[0] == "not_fixed"
+    assert evaluate(never, "cip/6.1", (50, 0))[0] == "not_fixed"
     late = parse_issue("introduced-version:\n  mainline: [v5.1-rc1]\n")
-    assert evaluate(late, "cip/4.19", 137)[0] == "introduced_after_branch"
-    assert evaluate(late, "cip/5.10", 99)[0] == "not_fixed"
+    assert evaluate(late, "cip/4.19", (137, 0))[0] == "introduced_after_branch"
+    assert evaluate(late, "cip/5.10", (99, 0))[0] == "not_fixed"
     backport = parse_issue("introduced-by:\n  mainline: [aa]\n  cip/4.19: [bb]\n"
                            "introduced-version:\n  mainline: [v5.1-rc1]\n")
-    assert evaluate(backport, "cip/4.19", 137)[0] == "not_fixed"     # bug backported into the branch
-    assert evaluate(parse_issue("introduced-version:\n  mainline: [v4.19-rc1]\n"), "cip/4.19", 1)[0] == "not_fixed"
+    assert evaluate(backport, "cip/4.19", (137, 0))[0] == "not_fixed"   # bug backported into the branch
+    early = parse_issue("introduced-version:\n  mainline: [v4.19-rc1]\n")
+    assert evaluate(early, "cip/4.19", (1, 0))[0] == "not_fixed"
+
+    # Writes: per-item results, a partly applied batch, and a failed batch.
+    class FakeClient(Client):
+        def __init__(self):
+            super().__init__("example.test", "t")
+            self.calls = 0
+
+        def request(self, method, path, params=None, body=None):
+            self.calls += 1
+            ids = [i["findingId"] for i in body["findings"]]
+            if self.calls == 2:
+                raise ApiError("HTTP 500 for PUT ...\nbody")
+            return {"results": [{"findingId": ids[0], "success": True},
+                                {"findingId": ids[1], "success": False, "error": "not found"}]}
+
+    items = [{"findingId": f"f{n}", "status": "RESOLVED"} for n in range(WRITE_BATCH + 3)]
+    got = apply_batches(FakeClient(), "pv", items)
+    assert len(got) == len(items)
+    assert got["f0"] == "set to RESOLVED"
+    assert got["f1"] == "failed: not found"
+    assert got["f2"] == "failed: no result returned for this finding"
+    assert got[f"f{WRITE_BATCH}"] == "failed: HTTP 500 for PUT ..."   # second batch failed, still recorded
     print("self-check passed")
 
 

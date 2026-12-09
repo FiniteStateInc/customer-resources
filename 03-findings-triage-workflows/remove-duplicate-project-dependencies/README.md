@@ -70,6 +70,7 @@ One row per project dependency in a duplicate group, newest first within each gr
 | `child_version_id`, `child_version_name`, `child_version_created` | the child version this dependency points at, and when it was created |
 | `dependency_id` | the project dependency itself (what `--apply` removes) |
 | `relationship_type`, `attached_at`, `attached_by` | the dependency's relationship type, and when and by whom it was attached |
+| `carry_forward` | whether the platform copies this dependency into the parent's next version (`true`/`false`) |
 | `reason` | why it is kept or removed |
 | `result` | after `--apply`: `removed`, `already gone`, or `failed: <error>` |
 

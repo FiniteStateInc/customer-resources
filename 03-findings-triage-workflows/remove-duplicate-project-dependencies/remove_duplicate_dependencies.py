@@ -36,6 +36,7 @@ import datetime
 import email.utils
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -49,8 +50,8 @@ DEP_PAGE_SIZE = 500
 VERSION_PAGE_SIZE = 1000
 
 CSV_COLUMNS = ["child_project_id", "child_project_name", "decision", "child_version_id", "child_version_name",
-               "child_version_created", "dependency_id", "relationship_type", "attached_at", "attached_by",
-               "reason", "result"]
+               "child_version_created", "dependency_id", "relationship_type", "carry_forward", "attached_at",
+               "attached_by", "reason", "result"]
 
 
 def die(msg):
@@ -76,6 +77,23 @@ def group_duplicates(deps):
             if len({r["dependencyProjectVersion"]["id"] for r in rows}) > 1}
 
 
+def parse_time(value):
+    """An API timestamp as an aware datetime, or None if it can't be read.
+    Accepts a trailing Z and any number of fractional digits (Python 3.9's
+    fromisoformat takes neither); a time without an offset is taken as UTC."""
+    if not value:
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    text = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], text, count=1)
+    try:
+        when = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+
+
 def choose_keep(rows, created, keep_ids):
     """Decide one group. Returns (kept version ids, reason), or (None, reason)
     when the group must be left alone.
@@ -88,13 +106,11 @@ def choose_keep(rows, created, keep_ids):
     chosen = versions & keep_ids
     if chosen:
         return chosen, "chosen with --keep"
-    unknown = sorted(v for v in versions if not created.get(v))
+    unknown = sorted(v for v in versions if parse_time(created.get(v)) is None)
     if unknown:
         return None, (f"creation time unknown for {len(unknown)} version(s) ({', '.join(unknown)}); "
                       "pass --keep <child version id> for this group")
-    # ISO-8601 UTC strings from the API sort chronologically; normalise the
-    # trailing Z so mixed spellings still compare.
-    newest = max(versions, key=lambda v: (created[v].replace("Z", "+00:00"), v))
+    newest = max(versions, key=lambda v: (parse_time(created[v]), v))
     return {newest}, f"newest version (created {created[newest]})"
 
 
@@ -107,7 +123,9 @@ def plan(deps, created, keep_ids, only_children=None):
         if only_children and pid not in only_children:
             continue
         kept, reason = choose_keep(rows, created, keep_ids)
-        for r in sorted(rows, key=lambda r: created.get(r["dependencyProjectVersion"]["id"]) or "", reverse=True):
+        oldest = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+        for r in sorted(rows, key=lambda r: parse_time(created.get(r["dependencyProjectVersion"]["id"])) or oldest,
+                        reverse=True):
             vid = r["dependencyProjectVersion"]["id"]
             if kept is None:
                 decision = "skip"
@@ -125,6 +143,7 @@ def plan(deps, created, keep_ids, only_children=None):
                 "child_version_created": created.get(vid) or "",
                 "dependency_id": r["id"],
                 "relationship_type": r.get("relationshipType") or "",
+                "carry_forward": "" if r.get("carryForward") is None else str(bool(r["carryForward"])).lower(),
                 "attached_at": r.get("createdAt") or "",
                 "attached_by": r.get("createdBy") or "",
                 "reason": reason if decision != "remove" else f"older than the kept version ({reason})",
@@ -374,11 +393,20 @@ def self_check():
     assert choose_keep(groups["A"], {"a1": "x", "a2": "2026-01-01T00:00:00Z", "a3": ""}, set())[0] is None
     tie = {"a1": "2026-01-01T00:00:00Z", "a2": "2026-01-01T00:00:00+00:00", "a3": "2025-01-01T00:00:00Z"}
     assert choose_keep(groups["A"], tie, set())[0] == {"a2"}       # equal times: deterministic by id
+    # Times compare as instants, not strings: offsets and fraction lengths differ.
+    offsets = {"a1": "2026-05-01T02:00:00+02:00", "a2": "2026-05-01T01:00:00Z", "a3": "2026-04-01T00:00:00Z"}
+    assert choose_keep(groups["A"], offsets, set())[0] == {"a2"}   # 00:00Z vs 01:00Z
+    fractions = {"a1": "2026-05-01T00:00:00.5Z", "a2": "2026-05-01T00:00:00.123456Z", "a3": "2026-05-01T00:00:00Z"}
+    assert choose_keep(groups["A"], fractions, set())[0] == {"a1"}
+    assert parse_time("2026-05-01T00:00:00") == parse_time("2026-05-01T00:00:00.000Z")   # no offset = UTC
 
     rows, remove = plan(deps, created, set())
     assert sorted(remove) == ["d1", "d3", "d7"], remove
     assert [r["decision"] for r in rows if r["child_project_id"] == "D"] == ["keep", "keep", "remove"]
     assert rows[0]["child_project_id"] == "A"                     # biggest group first
+    assert {r["carry_forward"] for r in rows} == {""}             # field absent -> blank
+    deps[0]["carryForward"] = True
+    assert plan(deps, created, set())[0][2]["carry_forward"] == "true"   # d1 is A's oldest row
     assert {r["dependency_id"] for r in rows} == {"d1", "d2", "d3", "d7", "d8", "d9"}
 
     rows, remove = plan(deps, created, {"x1"})                    # keep the older one in D
