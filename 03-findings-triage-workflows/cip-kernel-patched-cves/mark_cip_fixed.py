@@ -193,7 +193,7 @@ def pick_kernel(findings, version=None, component_id=None):
 
     def ident(f):
         c = comp(f)
-        return c.get("id") or f"{c.get('name', '')} {c.get('version', '')}"
+        return str(c["id"]) if c.get("id") is not None else f"{c.get('name', '')} {c.get('version', '')}"
 
     def listing(fs):
         kernels = {}
@@ -204,7 +204,7 @@ def pick_kernel(findings, version=None, component_id=None):
 
     chosen = findings
     if component_id:
-        chosen = [f for f in chosen if comp(f).get("id") == component_id.strip()]
+        chosen = [f for f in chosen if str(comp(f).get("id")) == component_id.strip()]
     if version:
         chosen = [f for f in chosen if (comp(f).get("version") or "").strip().lower() == version.strip().lower()]
     kernels, _ = listing(chosen)
@@ -277,13 +277,16 @@ def evaluate(issue, branch, target):
     return "not_fixed", "", "", "No CIP fix recorded for this branch"
 
 
-def http_get(url, attempts=4):
-    """GET from GitLab, retrying network errors and 429/5xx with backoff."""
+def http_get(url, attempts=4, missing_ok=False):
+    """GET from GitLab, retrying network errors and 429/5xx with backoff.
+    With missing_ok, a 404 returns None instead of stopping the run."""
     for attempt in range(attempts):
         try:
             with urllib.request.urlopen(urllib.request.Request(url), timeout=TIMEOUT) as resp:
                 return resp.read()
         except urllib.error.HTTPError as e:
+            if e.code == 404 and missing_ok:
+                return None
             if e.code not in RETRY_STATUSES or attempt == attempts - 1:
                 die(f"HTTP {e.code} for GET {url}")
             wait = retry_after_seconds(e.headers.get("Retry-After"), 2.0 ** (attempt + 1))
@@ -295,31 +298,35 @@ def http_get(url, attempts=4):
         time.sleep(wait)
 
 
-def load_tracker(ref, local_dir):
+def commit_on_gitlab(sha):
+    """Whether the official cip-kernel-sec project on gitlab.com has this commit."""
+    return http_get(f"{GITLAB_API}/repository/commits/{sha}", missing_ok=True) is not None
+
+
+def load_tracker(ref, local_dir, on_gitlab=commit_on_gitlab):
     """Return (sha, {CVE-ID: issue}). Downloads the issues/ tree at one pinned
     commit, or reads a local checkout when --cip-sec-dir is given."""
     issues = {}
     if local_dir:
-        # The proof links in each reason name the tracker commit, so a local
-        # checkout must be a git checkout whose HEAD is also on gitlab.com.
-        # Local edits to issues/ would make the linked commit show different
-        # evidence from what decided the run, so a modified tree is refused.
+        # The proof links in each reason name the tracker commit on gitlab.com,
+        # so the checkout's HEAD must be a commit of the official project there
+        # (not a fork or local commit), and issues/ must match it: local edits
+        # would make the linked commit show different evidence.
         try:
             sha = subprocess.run(["git", "-C", local_dir, "rev-parse", "HEAD"], capture_output=True,
                                  text=True, check=True).stdout.strip()
             dirty = subprocess.run(["git", "-C", local_dir, "status", "--porcelain", "--", "issues"],
                                    capture_output=True, text=True, check=True).stdout.strip()
-            published = subprocess.run(["git", "-C", local_dir, "branch", "-r", "--contains", "HEAD"],
-                                       capture_output=True, text=True, check=True).stdout.strip()
         except (OSError, subprocess.CalledProcessError):
             die(f"--cip-sec-dir {local_dir} must be a git checkout of cip-kernel-sec "
                 "(its commit is linked in every reason)")
         if dirty:
             die(f"--cip-sec-dir {local_dir} has local changes under issues/; discard them, "
                 "so the linked commit matches the files read")
-        if not published:
-            die(f"--cip-sec-dir {local_dir} is at {sha[:12]}, which is on no remote branch, so the tracker "
-                "links in each reason would not resolve; check out a commit fetched from gitlab.com")
+        if not on_gitlab(sha):
+            die(f"--cip-sec-dir {local_dir} is at {sha[:12]}, which the official cip-kernel-sec project on "
+                "gitlab.com doesn't have, so the tracker links in each reason would not resolve; "
+                "check out a commit from that project")
         idir = os.path.join(local_dir, "issues")
         try:
             for name in os.listdir(idir):
@@ -428,10 +435,10 @@ class Client:
         is never touched. The route answers 200 for a partly applied batch, so
         the per-item results are what say whether each write landed."""
         resp = self.request("PUT", f"/findings/{pvid}/status/bulk", body={"findings": items})
-        results = {r.get("findingId"): r for r in (resp or {}).get("results", [])}
+        results = {str(r.get("findingId")): r for r in (resp or {}).get("results", [])}
         out = {}
         for item in items:
-            r = results.get(item["findingId"])
+            r = results.get(str(item["findingId"]))
             if r is None:
                 out[item["findingId"]] = "failed: no result returned for this finding"
             elif r.get("success"):
@@ -507,8 +514,10 @@ def main(argv=None):
         die(str(e))
     out = args.csv or f"cip-triage-{args.project_version_id}.csv"
     if not findings:
-        with open(out, "w", newline="", encoding="utf-8") as fh:
-            csv.DictWriter(fh, fieldnames=CSV_COLUMNS).writeheader()
+        for path, columns in ((out, CSV_COLUMNS), (args.export_matches, MATCH_COLUMNS)):
+            if path:
+                with open(path, "w", newline="", encoding="utf-8") as fh:
+                    csv.DictWriter(fh, fieldnames=columns).writeheader()
         print(f"No open CVE findings on a component named {sorted(names)} in {args.project_version_id}. "
               "Nothing to do. (Check --component-name if the kernel component has another name.)")
         return
@@ -657,6 +666,8 @@ ignore:
         except ValueError as e:
             assert "id k1" in str(e) and "id k2" in str(e)
     assert pick_kernel(twins, component_id="k2") == [twins[1]]
+    numeric = [{"component": {"id": 7, "name": "linux"}}, {"component": {"id": 8, "name": "linux"}}]
+    assert pick_kernel(numeric, component_id="8") == [numeric[1]]   # ids compared as text
     assert pick_kernel([kf("k1"), kf("k2", version="5.10.1")], "5.10.1") == [kf("k2", version="5.10.1")]
     try:
         pick_kernel(twins, component_id="nope")
@@ -666,10 +677,10 @@ ignore:
 
     # --cip-sec-dir must be a clean git checkout with issue files.
     with tempfile.TemporaryDirectory() as tmp:
-        def refused(path):
+        def refused(path, on_gitlab=lambda sha: True):
             try:
                 with contextlib.redirect_stderr(io.StringIO()):
-                    load_tracker("master", path)
+                    load_tracker("master", path, on_gitlab)
             except SystemExit:
                 return True
             return False
@@ -685,14 +696,10 @@ ignore:
                 fh.write(sample)
             subprocess.run(git + ["add", "-A"], check=True, capture_output=True)
             subprocess.run(git + ["commit", "-qm", "t"], check=True, capture_output=True)
-            assert refused(tmp)                                          # commit on no remote branch
-            with tempfile.TemporaryDirectory() as origin:
-                subprocess.run(["git", "init", "-q", "--bare", origin], check=True, capture_output=True)
-                subprocess.run(git + ["remote", "add", "origin", origin], check=True, capture_output=True)
-                subprocess.run(git + ["push", "-q", "origin", "HEAD:refs/heads/master"], check=True,
-                               capture_output=True)
-                subprocess.run(git + ["fetch", "-q", "origin"], check=True, capture_output=True)
-                sha, loaded = load_tracker("master", tmp)
+            assert refused(tmp, on_gitlab=lambda sha: False)             # commit gitlab.com doesn't have
+            asked = []
+            sha, loaded = load_tracker("master", tmp, on_gitlab=lambda c: asked.append(c) or True)
+            assert asked == [sha]                                        # the HEAD commit is what's checked
             assert len(sha) == 40 and loaded["CVE-2020-0001"]["fixed-version"]["cip/4.19"] == ["v4.19.325-cip119"]
             with open(os.path.join(tmp, "issues", "CVE-2020-0001.yml"), "a", encoding="utf-8") as fh:
                 fh.write("\n# edited\n")
@@ -746,6 +753,12 @@ ignore:
     assert got["f1"] == "failed: not found"
     assert got["f2"] == "failed: no result returned for this finding"
     assert got[f"f{WRITE_BATCH}"] == "failed: HTTP 500 for PUT ..."   # second batch failed, still recorded
+
+    class EchoClient(Client):                                       # echoes the id as a number
+        def request(self, method, path, params=None, body=None):
+            return {"results": [{"findingId": int(i["findingId"]), "success": True} for i in body["findings"]]}
+    assert EchoClient("example.test", "t").bulk_status("pv", [{"findingId": "123", "status": "RESOLVED"}]) == \
+        {"123": "set to RESOLVED"}
     print("self-check passed")
 
 

@@ -52,7 +52,7 @@ python3 mark_cip_fixed.py --project-version-id <id> --cip-release v4.19.325-cip1
 | `--component-version` | | only the kernel component at this version, when that picks out exactly one |
 | `--overwrite` | off | also update findings that already have a VEX status |
 | `--ref` | `master` | tracker git ref to use |
-| `--cip-sec-dir` | download | use a local git checkout of the tracker instead; its commit is the one linked in each reason, so it must be a commit fetched from gitlab.com (on a remote branch) with no local changes under `issues/` |
+| `--cip-sec-dir` | download | use a local git checkout of the tracker instead; its commit is the one linked in each reason, so its HEAD must be a commit of the official cip-kernel-sec project (checked against gitlab.com) with no local changes under `issues/` |
 | `--csv` | `cip-triage-<id>.csv` | decision report path |
 | `--export-matches PATH` | off | also write a CSV of only the matching findings (finding ID, CVE, CIP release that fixed it, and proof links: `cip_commit_urls`, `cip_release_url`, `mainline_fix_urls`, `tracker_url`, plus the reason that will be written) |
 | `--self-check` | | run the built-in tests and exit |
