@@ -63,7 +63,7 @@ PAGE_SIZE = 1000
 # ~500 bytes, up to ~1.6KB for the few 7-commit fixes, so 50 items stays under
 # the byte cap even if every item in a batch were one of those.
 WRITE_BATCH = 50
-UNTRIAGED = {None, "", "NO_STATUS", "NONE"}
+UNTRIAGED = {None, "", "NO_STATUS", "NONE", "OPEN", "UNKNOWN"}
 KERNEL_COMPONENT_NAMES = {"linux", "linux kernel", "linux_kernel", "kernel"}
 
 MATCH_COLUMNS = ["id", "cve", "component", "current_status", "new_status", "cip_fixed_in",
@@ -181,6 +181,13 @@ def branch_problem(release, branch):
         return (f"--cip-release {release} is a {kinds[0]} release but branch {branch} carries {kinds[1]} "
                 "releases; their release numbers can't be compared")
     return None
+
+
+def tracker_has_branch(issues, branch):
+    """Whether any tracker entry mentions the branch, so a typo or a series
+    CIP doesn't maintain is caught instead of reading as "no fix" everywhere."""
+    return any(branch in issue[key] for issue in issues.values()
+               for key in ("fixed-by", "fixed-version", "ignore"))
 
 
 def pick_kernel(findings, version=None, component_id=None):
@@ -510,6 +517,8 @@ def main(argv=None):
 
     sha, issues = load_tracker(args.ref, args.cip_sec_dir)
     print(f"CIP kernel-sec: {len(issues)} CVE entries at {sha}")
+    if not tracker_has_branch(issues, branch):
+        die(f"the CIP kernel-sec tracker has no entries for branch {branch}; check --branch / --cip-release")
     print(f"Branch {branch}, this build is {args.cip_release}")
 
     client = Client(args.domain, args.token)
@@ -718,6 +727,9 @@ ignore:
                 fh.write("\n# edited\n")
             assert refused(tmp)                                          # local edits under issues/
 
+    assert tracker_has_branch({"CVE-1": issue}, "cip/4.19-st")
+    assert tracker_has_branch({"CVE-1": issue}, "cip/4.4")            # mentioned only under ignore
+    assert not tracker_has_branch({"CVE-1": issue}, "cip/4.19.325")    # typo'd branch
     assert evaluate(issue, "cip/4.19", (137, 0))[0] == "fixed"
     assert evaluate(issue, "cip/4.19", (119, 0))[0] == "fixed"        # fixed in exactly this release
     assert evaluate(issue, "cip/4.19", (118, 0))[0] == "fixed_later"
