@@ -31,9 +31,11 @@ Python 3.9+ standard library only.
 """
 
 import argparse
+import contextlib
 import csv
 import datetime
 import email.utils
+import io
 import json
 import os
 import re
@@ -228,18 +230,30 @@ class Client:
         return list(self.paged(f"/project-versions/{version_id}/dependencies", DEP_PAGE_SIZE,
                                {"sort": "createdAt:asc"}))
 
-    def version_created(self, child_project_ids):
-        """{version id: created} for every version of the given child projects.
-        A child project the token can't read is reported and left out, so its
-        group needs --keep."""
-        created = {}
-        for pid in sorted(child_project_ids):
+    def version_created(self, groups):
+        """{version id: created} for every version of the child projects in
+        groups ({child project id: dependency rows}). A child project the token
+        can't read is reported and left out, so its group is skipped."""
+        created, forbidden = {}, []
+        for pid in sorted(groups):
             try:
                 for v in self.paged(f"/projects/{pid}/versions", VERSION_PAGE_SIZE):
                     if v.get("id") and v.get("created"):
                         created[v["id"]] = v["created"]
             except ApiError as e:
-                print(f"warning: can't list versions of child project {pid}: {e}", file=sys.stderr)
+                if e.status == 403:
+                    forbidden.append((groups[pid][0]["dependencyProject"].get("name") or "", pid))
+                else:
+                    print(f"warning: can't list versions of child project {pid}: {e}", file=sys.stderr)
+        if forbidden:
+            print(f"warning: your API token can't view {len(forbidden)} child project(s) (it lacks the "
+                  "VIEW_PROJECT permission on them), so the creation times of their versions can't be read "
+                  "and their groups are skipped; nothing is removed from them:", file=sys.stderr)
+            for name, pid in sorted(forbidden):
+                print(f"  {name or '(no name)'}  {pid}", file=sys.stderr)
+            print("To include them, ask an admin to give the token's user access to those projects, or pick "
+                  "the version to keep in each with --keep <child version id> (the CSV lists them).",
+                  file=sys.stderr)
         return created
 
     def delete_dependency(self, dependency_id):
@@ -417,6 +431,20 @@ def self_check():
 
     rows, remove = plan(deps, {}, set())                          # nothing readable: remove nothing
     assert remove == [] and {r["decision"] for r in rows} == {"skip"}
+
+    # A child project the token can't view is listed once, by name, and skipped.
+    class Fake(Client):
+        def paged(self, path, page_size, params=None):
+            if "/projects/A/" in path:
+                raise ApiError(403, "HTTP 403 ... Missing permission: VIEW_PROJECT")
+            yield {"id": "x1", "created": "2026-02-01T00:00:00Z"}
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        got = Fake("example.test", "t").version_created(group_duplicates(deps))
+    assert got == {"x1": "2026-02-01T00:00:00Z"}
+    assert "can't view 1 child project(s)" in err.getvalue() and "  child  A" in err.getvalue()
+    assert "HTTP 403" not in err.getvalue()
     print("self-check passed")
 
 
