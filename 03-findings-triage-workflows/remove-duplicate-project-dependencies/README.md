@@ -78,7 +78,7 @@ With `--apply`, the CSV is rewritten with the `result` of each removal, and the 
 
 ## Limitations
 
-- A group is **skipped** (nothing removed) when the creation time of one of its versions can't be read, for example because the token can't view that child project. The output names the versions; pass `--keep` to choose for that group.
+- A group is **skipped** (nothing removed) when the creation time of one of its versions can't be read. The usual cause is a token that can't view the child project (HTTP 403, missing `VIEW_PROJECT`): the script lists those child projects together in one warning. Give the token's user access to them, or pass `--keep` with the child version to keep in each (the CSV lists the versions).
 - "Newest" means most recently created. If your pipeline creates versions out of order (for example, rebuilding an old release), check the dry run, and use `--keep` where the newest-created version is not the one you want.
 - It fixes the parent version you name. Other versions of the parent, and the pipeline that attaches new builds, are unchanged; rerun after builds, or change the pipeline to remove the previous version when it attaches a new one.
 - Removals run one at a time, retrying when the parent version is busy (HTTP 409, for example while it is being branched) or rate-limited. A failed removal is reported in the CSV and does not stop the rest; the script exits non-zero if any failed.
