@@ -706,6 +706,8 @@ def _enrich_actions_with_llm(
             provider=getattr(cfg, "ai_provider", None) if cfg else None,
             model_high=getattr(cfg, "ai_model_high", None) if cfg else None,
             model_low=getattr(cfg, "ai_model_low", None) if cfg else None,
+            effort_high=getattr(cfg, "ai_effort_high", None) if cfg else None,
+            effort_low=getattr(cfg, "ai_effort_low", None) if cfg else None,
             deployment_context=(
                 additional_data.get("deployment_context") if additional_data else None
             ),

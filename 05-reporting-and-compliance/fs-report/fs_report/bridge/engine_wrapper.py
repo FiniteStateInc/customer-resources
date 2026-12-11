@@ -172,6 +172,8 @@ class EngineWrapper:
                 ai_provider=config_params.get("aiProvider"),
                 ai_model_high=config_params.get("aiModelHigh"),
                 ai_model_low=config_params.get("aiModelLow"),
+                ai_effort_high=config_params.get("aiEffortHigh"),
+                ai_effort_low=config_params.get("aiEffortLow"),
                 ai_depth=config_params.get("aiDepth", "summary"),
                 ai_prompts=config_params.get("aiPrompts", False),
                 ai_export=config_params.get("aiExport"),

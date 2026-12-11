@@ -1085,6 +1085,8 @@ def _enrich_dossiers_with_ai(
                     provider=getattr(config, "ai_provider", None),
                     model_high=getattr(config, "ai_model_high", None),
                     model_low=getattr(config, "ai_model_low", None),
+                    effort_high=getattr(config, "ai_effort_high", None),
+                    effort_low=getattr(config, "ai_effort_low", None),
                     deployment_context=deployment_context,
                     cache_scope=build_tenant_scope(
                         getattr(config, "domain", None),

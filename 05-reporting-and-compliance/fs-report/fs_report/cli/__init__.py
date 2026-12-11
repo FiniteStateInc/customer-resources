@@ -281,6 +281,8 @@ _RUN_FLAGS = {
     "--ai-provider",
     "--ai-model-high",
     "--ai-model-low",
+    "--ai-effort-high",
+    "--ai-effort-low",
     "--ai-depth",
     "--ai-prompts",
     "--ai-analysis",

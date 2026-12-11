@@ -1038,6 +1038,8 @@ def triage_prioritization_transform(
             provider=ai_config.get("provider"),
             model_high=ai_config.get("model_high"),
             model_low=ai_config.get("model_low"),
+            effort_high=ai_config.get("effort_high"),
+            effort_low=ai_config.get("effort_low"),
             nvd_api_key=ai_config.get("nvd_api_key"),
             scoring_config=scoring_config,
             deployment_context=(
@@ -3438,6 +3440,8 @@ def _get_ai_config(
         "provider": None,
         "model_high": None,
         "model_low": None,
+        "effort_high": None,
+        "effort_low": None,
         "nvd_api_key": None,
     }
 
@@ -3450,6 +3454,8 @@ def _get_ai_config(
         result["provider"] = getattr(config, "ai_provider", None)
         result["model_high"] = getattr(config, "ai_model_high", None)
         result["model_low"] = getattr(config, "ai_model_low", None)
+        result["effort_high"] = getattr(config, "ai_effort_high", None)
+        result["effort_low"] = getattr(config, "ai_effort_low", None)
         result["nvd_api_key"] = getattr(config, "nvd_api_key", None)
     # Fall back to additional_data['config']
     elif additional_data and "config" in additional_data:
@@ -3462,6 +3468,8 @@ def _get_ai_config(
             result["provider"] = getattr(cfg, "ai_provider", None)
             result["model_high"] = getattr(cfg, "ai_model_high", None)
             result["model_low"] = getattr(cfg, "ai_model_low", None)
+            result["effort_high"] = getattr(cfg, "ai_effort_high", None)
+            result["effort_low"] = getattr(cfg, "ai_effort_low", None)
             result["nvd_api_key"] = getattr(cfg, "nvd_api_key", None)
 
     # Enforce minimum cache TTL for AI calls — these are expensive and stable
@@ -3482,6 +3490,8 @@ def _generate_ai_guidance(
     provider: str | None = None,
     model_high: str | None = None,
     model_low: str | None = None,
+    effort_high: str | None = None,
+    effort_low: str | None = None,
     nvd_api_key: str | None = None,
     scoring_config: dict[str, Any] | None = None,
     deployment_context: Any | None = None,
@@ -3539,6 +3549,8 @@ def _generate_ai_guidance(
             provider=provider,
             model_high=model_high,
             model_low=model_low,
+            effort_high=effort_high,
+            effort_low=effort_low,
             deployment_context=deployment_context,
             cache_scope=cache_scope,
         )

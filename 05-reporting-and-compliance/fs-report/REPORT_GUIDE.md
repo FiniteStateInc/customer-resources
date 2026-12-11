@@ -885,12 +885,14 @@ Supports multiple LLM providers (auto-detected from environment variables):
 
 | Provider | Env Variable | Summary Model | Fast Model |
 |----------|-------------|---------------|------------|
-| **Anthropic** (default) | `ANTHROPIC_API_KEY` | Claude Opus | Claude Sonnet |
+| **Anthropic** (default) | `ANTHROPIC_API_KEY` | Claude Sonnet 5.5 | Claude Sonnet 5.5 |
 | **OpenAI** | `OPENAI_API_KEY` | GPT-4o | GPT-4o-mini |
 | **GitHub Copilot** | `GITHUB_TOKEN` | GPT-4o | GPT-4o-mini |
 | **Google Gemini** | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | Gemini 2.5 Pro | Gemini 2.5 Flash |
 
 Set one of the environment variables above, or use `--ai-provider` to choose explicitly. Results are cached in `~/.fs-report/cache.db`.
+
+On Anthropic, summary calls ask for medium thinking effort and fast-model calls for low, when the model accepts it (Sonnet 4.6 and later, Opus 4.5 and later, Haiku 5.5); older models such as Haiku 4.5 or Sonnet 4.5 get the API default. Change either tier with `--ai-effort-high` / `--ai-effort-low` (or the `ai_effort_high` / `ai_effort_low` config keys): `low`, `medium`, `high`, `xhigh`, `max`, or `off` to send no effort setting, for a proxy that rejects it. Higher effort reasons more but runs slower and costs more. The effort is part of the AI cache key, so changing it regenerates cached guidance.
 
 **NVD Fix Version Enrichment:**
 
@@ -1920,8 +1922,10 @@ Most reports generate output in multiple formats:
 | `--component-version` | Version range for component filtering | Component Impact, Component Remediation Package | `--component-version ">=3.0,<3.0.7"` |
 | `--baseline-version` | Baseline version ID | Version Comparison | `--baseline-version 12345` |
 | `--current-version` | Current version ID | Version Comparison | `--current-version 67890` |
-| `--ai-model-high` | Override the "high" (summary) LLM model | AI-enabled reports | `--ai-model-high claude-sonnet-4-20250514` |
-| `--ai-model-low` | Override the "low" (fast) LLM model | AI-enabled reports | `--ai-model-low claude-sonnet-4-6` |
+| `--ai-model-high` | Override the "high" (summary) LLM model | AI-enabled reports | `--ai-model-high claude-sonnet-5-5` |
+| `--ai-model-low` | Override the "low" (fast) LLM model | AI-enabled reports | `--ai-model-low claude-sonnet-5-5` |
+| `--ai-effort-high` | Thinking effort for summaries (`low`, `medium`, `high`, `xhigh`, `max`, `off`); Anthropic only, default `medium` | AI-enabled reports | `--ai-effort-high high` |
+| `--ai-effort-low` | Thinking effort for per-component guidance (same values); Anthropic only, default `low` | AI-enabled reports | `--ai-effort-low medium` |
 | `--product-type` | Product type for AI persona selection | AI-enabled reports | `--product-type firmware` |
 | `--network-exposure` | Network exposure level | AI-enabled reports | `--network-exposure air_gapped` |
 | `--context-file` | Deployment context YAML file | AI-enabled reports | `--context-file deployment.yaml` |

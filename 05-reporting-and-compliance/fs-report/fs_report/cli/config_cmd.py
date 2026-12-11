@@ -120,10 +120,20 @@ def show() -> None:
         "ai_depth",
         "ai_model_high",
         "ai_model_low",
+        "ai_effort_high",
+        "ai_effort_low",
         "serve_port",
         "update_check",
     ]:
         val = cfg.get(key)
+        if key in ("ai_effort_high", "ai_effort_low") and val is not None:
+            # Show what a run uses: a bare YAML ``off`` reads as False.
+            from fs_report.llm_client import normalize_effort
+
+            try:
+                val = normalize_effort(val, key)
+            except ValueError:
+                val = f"{val} (invalid)"
         if val is not None:
             table.add_row(key, str(val), "config file")
 

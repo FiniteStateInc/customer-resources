@@ -220,6 +220,28 @@ def _invalidate_findings_cache_for_versions(
 # ── create_config ────────────────────────────────────────────────────
 
 
+def _resolve_effort(value: Any, flag: str, ai: bool) -> Union[str, None]:
+    """Normalise an effort level from a flag or config.yaml.
+
+    Uses ``llm_client.normalize_effort``, the one place the levels and the
+    YAML ``off`` -> ``False`` reading are defined. An invalid value exits 1
+    when ``--ai`` is on; without ``--ai`` no client is built, so it is
+    dropped with a warning instead of failing the run.
+    """
+    from rich.markup import escape
+
+    from fs_report.llm_client import normalize_effort
+
+    try:
+        return normalize_effort(value, flag)
+    except ValueError as exc:
+        if ai:
+            console.print(f"[red]Error: {escape(str(exc))}[/red]")
+            raise typer.Exit(1) from exc
+        console.print(f"[yellow]Warning: {escape(str(exc))}; ignored[/yellow]")
+        return None
+
+
 def create_config(
     recipes: Union[Path, None] = None,
     output: Union[Path, None] = None,
@@ -246,6 +268,8 @@ def create_config(
     ai_provider: Union[str, None] = None,
     ai_model_high: Union[str, None] = None,
     ai_model_low: Union[str, None] = None,
+    ai_effort_high: Union[str, None] = None,
+    ai_effort_low: Union[str, None] = None,
     ai_depth: str = "summary",
     ai_prompts: bool = False,
     ai_export: Union[str, None] = None,
@@ -481,6 +505,16 @@ def create_config(
     ai_model_low = merge_config(
         ai_model_low, None, "ai_model_low", None, config_data=cfg
     )
+    ai_effort_high = _resolve_effort(
+        merge_config(ai_effort_high, None, "ai_effort_high", None, config_data=cfg),
+        "--ai-effort-high",
+        ai,
+    )
+    ai_effort_low = _resolve_effort(
+        merge_config(ai_effort_low, None, "ai_effort_low", None, config_data=cfg),
+        "--ai-effort-low",
+        ai,
+    )
 
     # Merge deployment context from config file / env var
     context_file = merge_config(
@@ -616,6 +650,8 @@ def create_config(
         ai_provider=ai_provider,
         ai_model_high=ai_model_high,
         ai_model_low=ai_model_low,
+        ai_effort_high=ai_effort_high,
+        ai_effort_low=ai_effort_low,
         ai_depth=ai_depth,
         ai_prompts=ai_prompts,
         ai_export=ai_export,
@@ -758,6 +794,8 @@ def run_reports(
     ai_provider: Union[str, None] = None,
     ai_model_high: Union[str, None] = None,
     ai_model_low: Union[str, None] = None,
+    ai_effort_high: Union[str, None] = None,
+    ai_effort_low: Union[str, None] = None,
     ai_depth: str = "summary",
     ai_prompts: bool = False,
     ai_export: Union[str, None] = None,
@@ -865,6 +903,8 @@ def run_reports(
             ai_provider=ai_provider,
             ai_model_high=ai_model_high,
             ai_model_low=ai_model_low,
+            ai_effort_high=ai_effort_high,
+            ai_effort_low=ai_effort_low,
             ai_depth=ai_depth,
             ai_prompts=ai_prompts,
             ai_export=ai_export,
@@ -1023,6 +1063,10 @@ def run_reports(
                 model_info += f", model-high: {config.ai_model_high}"
             if config.ai_model_low:
                 model_info += f", model-low: {config.ai_model_low}"
+            if config.ai_effort_high:
+                model_info += f", effort-high: {config.ai_effort_high}"
+            if config.ai_effort_low:
+                model_info += f", effort-low: {config.ai_effort_low}"
             logger.info(
                 f"  AI remediation: Enabled (depth: {config.ai_depth}{provider_info}{model_info})"
             )
@@ -1781,6 +1825,22 @@ def run_command(
         "Overrides the built-in default for the active provider.",
         rich_help_panel=_AI,
     ),
+    ai_effort_high: Union[str, None] = typer.Option(
+        None,
+        "--ai-effort-high",
+        help="Thinking effort for summaries: low, medium, high, xhigh, max, "
+        "or off (send none). Anthropic models that accept effort only; "
+        "default medium.",
+        rich_help_panel=_AI,
+    ),
+    ai_effort_low: Union[str, None] = typer.Option(
+        None,
+        "--ai-effort-low",
+        help="Thinking effort for per-component guidance: low, medium, high, "
+        "xhigh, max, or off (send none). Anthropic models that accept effort "
+        "only; default low.",
+        rich_help_panel=_AI,
+    ),
     ai_depth: str = typer.Option(
         "summary",
         "--ai-depth",
@@ -2482,6 +2542,8 @@ def run_command(
         ai_provider=ai_provider,
         ai_model_high=ai_model_high,
         ai_model_low=ai_model_low,
+        ai_effort_high=ai_effort_high,
+        ai_effort_low=ai_effort_low,
         ai_depth=ai_depth,
         ai_prompts=ai_prompts,
         ai_export=ai_export,

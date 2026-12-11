@@ -27,7 +27,7 @@ Provides LLM-generated remediation summaries at three scopes:
 - Finding: Fix version, workaround, code search hints (full depth only)
 
 Supports multiple LLM providers:
-- Anthropic Claude (default): Opus for summaries, Sonnet for bulk guidance
+- Anthropic Claude (default): Sonnet 5.5 for both summaries and bulk guidance
 - OpenAI: GPT-4o for summaries, GPT-4o-mini for bulk guidance
 - GitHub Copilot: Uses OpenAI SDK with Copilot endpoint (OAuth device flow supported)
 - Google Gemini: Uses OpenAI-compatible endpoint
@@ -42,7 +42,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -64,15 +66,91 @@ TOKENS_PER_CVE = 500  # extra budget per CVE for combined analysis
 MAX_ANALYSIS_TOKENS_CAP = 16000  # hard ceiling for a single call
 
 # Provider -> (summary_model, component_model)
-# Use alias IDs (e.g. "claude-opus-4-6") rather than date-pinned IDs
-# (e.g. "claude-opus-4-6-20260205") so the API routes to the latest
+# Use alias IDs (e.g. "claude-sonnet-5-5") rather than date-pinned IDs
+# (e.g. "claude-sonnet-5-5-20261101") so the API routes to the latest
 # snapshot automatically and we never 404 on a retired model.
 MODEL_MAP: dict[str, tuple[str, str]] = {
-    "anthropic": ("claude-opus-4-6", "claude-sonnet-4-6"),
+    "anthropic": ("claude-sonnet-5-5", "claude-sonnet-5-5"),
     "openai": ("gpt-4o", "gpt-4o-mini"),
     "copilot": ("gpt-4o", "gpt-4o-mini"),
     "gemini": ("gemini-2.5-pro", "gemini-2.5-flash"),
 }
+
+# Thinking effort per tier for Anthropic calls. Sonnet 5.5 thinks at "high"
+# effort by default, and thinking shares each call's small budget (500-800
+# tokens per finding, 1,500-2,000 per summary), so at the default many calls
+# hit max_tokens and are retried. Short per-finding guidance needs little
+# reasoning; summaries and per-action analysis get a step more.
+TIER_EFFORT: dict[str, str] = {"component": "low", "summary": "medium"}
+
+# Values accepted for ``--ai-effort-high`` / ``--ai-effort-low`` (and the
+# ``effort_high`` / ``effort_low`` arguments). "off" sends no effort field at
+# all, for a proxy or gateway that rejects it.
+EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+EFFORT_CHOICES: tuple[str, ...] = (*EFFORT_LEVELS, "off")
+
+
+def normalize_effort(value: Any, name: str = "effort") -> str | None:
+    """Return ``value`` stripped and lowercased, or ``None`` when unset.
+
+    YAML 1.1 reads a bare ``off`` (or ``no`` / ``false``) as ``False``, so
+    ``False`` means "off". Raises ``ValueError`` naming ``name`` for anything
+    outside ``EFFORT_CHOICES``, ``True`` included (a bare ``on`` / ``yes``).
+    """
+    if value is None:
+        return None
+    if value is False:
+        return "off"
+    if value is True:
+        raise ValueError(
+            f"{name} must be one of {', '.join(EFFORT_CHOICES)}, got true "
+            "(a bare on/yes/true in YAML reads as true; quote the level)"
+        )
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text not in EFFORT_CHOICES:
+        raise ValueError(
+            f"{name} must be one of {', '.join(EFFORT_CHOICES)}, got {value!r}"
+        )
+    return text
+
+
+# Oldest version of each Claude family that accepts ``output_config.effort``
+# with "low" and "medium" (the defaults). A level a model does not take (say
+# "xhigh" through ``--ai-effort-high``) is a 400 naming the field, so it gets
+# the same fallback as below. Older models (Sonnet 4.5, Haiku 4.5, Claude 3.x,
+# ...) reject the field with a 400, so it is sent only to models at or past
+# these versions. A 400 that names the field anyway (a proxy, or a model this
+# table misjudges) turns effort off for that model; see ``_anthropic_create``.
+_EFFORT_MIN_VERSION: dict[str, tuple[int, int]] = {
+    "opus": (4, 5),
+    "sonnet": (4, 6),
+    "haiku": (5, 5),
+    "fable": (5, 0),
+    "mythos": (5, 0),
+}
+_CLAUDE_MODEL_RE = re.compile(
+    r"^claude-(?P<family>[a-z]+)-(?P<major>\d+)(?:-(?P<minor>\d{1,2}))?(?:-\d{8})?$"
+)
+
+
+def _anthropic_supports_effort(model: str) -> bool:
+    """True when ``model`` is a Claude ID known to accept the effort levels in
+    ``TIER_EFFORT`` (``"low"`` and ``"medium"``).
+
+    Unknown or unparseable IDs return False, so a model this table does not
+    know gets the API default instead of a 400.
+    """
+    match = _CLAUDE_MODEL_RE.match(model or "")
+    if not match:
+        return False
+    minimum = _EFFORT_MIN_VERSION.get(match["family"])
+    if minimum is None:
+        return False
+    version = (int(match["major"]), int(match["minor"] or 0))
+    return version >= minimum
+
 
 # Env var detection order
 _PROVIDER_ENV_VARS: list[tuple[str, str]] = [
@@ -476,11 +554,20 @@ def _anthropic_has_thinking(response: Any) -> bool:
     )
 
 
+def _is_effort_rejection(exc: Exception) -> bool:
+    """True for an HTTP 400 whose message names the effort field."""
+    if getattr(exc, "status_code", None) != 400:
+        return False
+    message = str(exc).lower()
+    return "effort" in message or "output_config" in message
+
+
 def _anthropic_no_text_error(response: Any) -> ValueError:
     """Describe a reply with no text block: block types plus ``stop_reason``.
 
     ``stop_reason == "max_tokens"`` means thinking used the whole budget;
-    anything else (``refusal``, ``end_turn``) is a genuinely text-less reply.
+    anything else (``end_turn``, ...) is a genuinely text-less reply. A
+    ``refusal`` never gets here: ``_call_llm`` raises for it first.
     """
     kinds = [
         str(getattr(block, "type", type(block).__name__))
@@ -511,6 +598,8 @@ class LLMClient:
         model_low: str | None = None,
         deployment_context: Any | None = None,
         cache_scope: str | None = None,
+        effort_high: str | None = None,
+        effort_low: str | None = None,
     ) -> None:
         """
         Initialize the LLM client.
@@ -528,8 +617,27 @@ class LLMClient:
                 AI text is never served to another account sharing the local
                 ``cache.db``. Optional; per-item project identity provides the
                 primary isolation, this adds the account boundary on top.
+            effort_high: Thinking effort for the summary tier (``EFFORT_CHOICES``;
+                "off" sends none). Defaults to ``TIER_EFFORT``. Sent only to
+                Anthropic models that accept effort.
+            effort_low: The same for the component tier.
         """
         self._deployment_ctx = deployment_context
+        # Effort each tier asks for; None means send no effort field ("off").
+        requested = {
+            "summary": normalize_effort(effort_high, "effort_high")
+            or TIER_EFFORT["summary"],
+            "component": normalize_effort(effort_low, "effort_low")
+            or TIER_EFFORT["component"],
+        }
+        # Set when the current thread's last call had its effort rejected and
+        # was retried without it: that reply must not be cached under the
+        # effort-tagged key computed before the call.
+        self._call_state = threading.local()
+        self._tier_effort: dict[str, str | None] = {
+            tier: (None if level == "off" else level)
+            for tier, level in requested.items()
+        }
         self._cache_scope = (cache_scope or "").strip()
 
         # Resolve provider and API key
@@ -561,6 +669,9 @@ class LLMClient:
         # Snapshot of what record_usage_metadata has already reported, so
         # repeat calls contribute only the delta (never double-count).
         self._usage_reported: dict[str, dict[str, int]] = {}
+        # Models whose API answered a request carrying ``output_config.effort``
+        # with a 400 naming that field; later calls to them omit it.
+        self._effort_rejected: set[str] = set()
 
         if self.cache_ttl > 0:
             logger.info(
@@ -670,9 +781,28 @@ class LLMClient:
                     project_notes TEXT,
                     verdict TEXT DEFAULT 'affected',
                     rationale TEXT DEFAULT '',
+                    effort TEXT DEFAULT '',
                     PRIMARY KEY (cve_id, scope)
                 )
             """)
+            # Tables created before the effort column gain it in place. Their
+            # rows read as "no effort sent", so they still serve a client that
+            # sends none (non-Anthropic providers, older models, "off").
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(cve_remediations)")
+            }
+            if "effort" not in columns:
+                try:
+                    conn.execute(
+                        "ALTER TABLE cve_remediations "
+                        "ADD COLUMN effort TEXT DEFAULT ''"
+                    )
+                except sqlite3.OperationalError as exc:
+                    # Another client sharing cache.db added it between the
+                    # check and the ALTER; SQLite has no ADD COLUMN IF NOT
+                    # EXISTS.
+                    if "duplicate column" not in str(exc).lower():
+                        raise
 
     # =========================================================================
     # Provider helpers
@@ -792,15 +922,47 @@ class LLMClient:
         raise ValueError(f"Unsupported provider: {self._provider}")
 
     def _anthropic_create(
-        self, model: str, system_msg: str, prompt: str, max_tokens: int
+        self,
+        model: str,
+        system_msg: str,
+        prompt: str,
+        max_tokens: int,
+        effort: str | None = None,
     ) -> Any:
-        """One Anthropic Messages call, counted and its usage recorded."""
-        response = self.client.messages.create(
-            model=model,
-            max_tokens=max_tokens,
-            system=system_msg,
-            messages=[{"role": "user", "content": prompt}],
-        )
+        """One Anthropic Messages call, counted and its usage recorded.
+
+        ``effort`` is sent as ``output_config.effort`` through ``extra_body``,
+        since the SDK versions this package allows predate the keyword. If the
+        API rejects that field with a 400, the call is repeated once without
+        it and the model is remembered, so later calls from this client use
+        the API default effort instead of failing.
+        """
+        request: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": system_msg,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if effort and model not in self._effort_rejected:
+            try:
+                response = self.client.messages.create(
+                    **request,
+                    extra_body={"output_config": {"effort": effort}},
+                )
+            except Exception as exc:
+                if not _is_effort_rejection(exc):
+                    raise
+                logger.warning(
+                    "%s rejected output_config.effort (%s); "
+                    "continuing without it for this client",
+                    model,
+                    exc,
+                )
+                self._effort_rejected.add(model)
+                self._call_state.effort_dropped = True
+                response = self.client.messages.create(**request)
+        else:
+            response = self.client.messages.create(**request)
         self._call_count += 1
         usage = getattr(response, "usage", None)
         self._record_usage(
@@ -809,6 +971,42 @@ class LLMClient:
             getattr(usage, "output_tokens", 0),
         )
         return response
+
+    def _tier(self, model_tier: str) -> tuple[str, str | None]:
+        """Return the ``(model, effort)`` that a tier's calls use.
+
+        Any tier other than ``"summary"`` uses the component model, and so the
+        component effort. Effort is ``None`` when none is sent: a provider
+        other than Anthropic, a model that does not accept it, a model that
+        rejected it earlier in this run, or "off".
+        """
+        if model_tier == "summary":
+            model, effort = self._summary_model, self._tier_effort["summary"]
+        else:
+            model, effort = self._component_model, self._tier_effort["component"]
+        if (
+            self._provider != "anthropic"
+            or not _anthropic_supports_effort(model)
+            or model in self._effort_rejected
+        ):
+            effort = None
+        return model, effort
+
+    def _cache_tag(self, model_tier: str) -> str:
+        """Provider, model and effort for the AI cache keys of a tier's calls.
+
+        Changing the effort sent regenerates rather than serving text written
+        at another effort. With no effort sent the tag is the plain
+        ``provider:model`` it was before effort existed, so those keys stay.
+        """
+        model, effort = self._tier(model_tier)
+        tag = f"{self._provider}:{model}"
+        return f"{tag}:effort={effort}" if effort else tag
+
+    def _effort_key(self, model_tier: str) -> dict[str, str]:
+        """``{"effort": ...}`` for a JSON cache key, or ``{}`` when none is sent."""
+        _, effort = self._tier(model_tier)
+        return {"effort": effort} if effort else {}
 
     def _call_llm(self, prompt: str, model_tier: str, max_tokens: int) -> str:
         """
@@ -822,14 +1020,15 @@ class LLMClient:
         Returns:
             The assistant's response text.
         """
-        model = (
-            self._summary_model if model_tier == "summary" else self._component_model
-        )
+        model, effort = self._tier(model_tier)
+        self._call_state.effort_dropped = False
 
         system_msg = build_system_message(self._deployment_ctx)
 
         if self._provider == "anthropic":
-            response = self._anthropic_create(model, system_msg, prompt, max_tokens)
+            response = self._anthropic_create(
+                model, system_msg, prompt, max_tokens, effort
+            )
             budget = max_tokens
             if (
                 getattr(response, "stop_reason", None) == "max_tokens"
@@ -849,7 +1048,7 @@ class LLMClient:
                 first_parts = _anthropic_text_parts(response)
                 try:
                     retried = self._anthropic_create(
-                        model, system_msg, prompt, MAX_ANALYSIS_TOKENS_CAP
+                        model, system_msg, prompt, MAX_ANALYSIS_TOKENS_CAP, effort
                     )
                 except Exception as exc:
                     if not first_parts:
@@ -860,7 +1059,13 @@ class LLMClient:
                         exc,
                     )
                 else:
-                    if _anthropic_text_parts(retried) or not first_parts:
+                    # A retry that refused replaces the first answer even when
+                    # it has no text, so the refusal check below sees it.
+                    if (
+                        _anthropic_text_parts(retried)
+                        or not first_parts
+                        or getattr(retried, "stop_reason", None) == "refusal"
+                    ):
                         response = retried
                         budget = MAX_ANALYSIS_TOKENS_CAP
                     else:
@@ -868,6 +1073,19 @@ class LLMClient:
                             "%s retry returned no text; using the truncated first answer",
                             model,
                         )
+            if getattr(response, "stop_reason", None) == "refusal":
+                # A refusal can arrive after some text was written. That text
+                # is not an answer, so it must not be parsed or cached.
+                # SDKs that predate ``stop_details`` keep it as a plain dict.
+                details = getattr(response, "stop_details", None)
+                if isinstance(details, dict):
+                    category = details.get("category")
+                else:
+                    category = getattr(details, "category", None)
+                raise ValueError(
+                    f"{model} declined the request "
+                    f"(stop_reason: 'refusal', category: {category!r})"
+                )
             if getattr(response, "stop_reason", None) == "max_tokens":
                 logger.warning(
                     "%s answer stopped on max_tokens=%d and may be truncated",
@@ -1053,7 +1271,8 @@ class LLMClient:
         serving another project's text.
 
         Only returns an entry generated by the currently-configured component
-        model, so swapping ``--ai-model-low`` forces a fresh API call.
+        model at the current component effort, so swapping ``--ai-model-low`` or
+        ``--ai-effort-low`` forces a fresh API call.
         """
         if not scope:
             return None
@@ -1067,10 +1286,18 @@ class LLMClient:
                 if row:
                     row_dict = dict(row)
                     cached_model = row_dict.get("generated_by") or ""
+                    cached_effort = row_dict.pop("effort", None) or ""
+                    wanted_effort = self._tier("component")[1] or ""
                     if cached_model and cached_model != self._component_model:
                         logger.debug(
                             f"Remediation cache model mismatch for {cve_id}: "
                             f"cached={cached_model}, requested={self._component_model}"
+                        )
+                    elif cached_effort != wanted_effort:
+                        logger.debug(
+                            f"Remediation cache effort mismatch for {cve_id}: "
+                            f"cached={cached_effort or 'none'}, "
+                            f"requested={wanted_effort or 'none'}"
                         )
                     elif self._is_fresh(row_dict.get("generated_at")):
                         # Backwards compat: old cache entries may lack verdict/rationale
@@ -1112,7 +1339,7 @@ class LLMClient:
         model after a model swap. Callers may pass a ``generated_by`` override
         (e.g. tests) and it is honored as-is.
         """
-        if not scope:
+        if not scope or self._effort_dropped():
             return
         try:
             with self._connection() as conn:
@@ -1120,8 +1347,8 @@ class LLMClient:
                     """INSERT OR REPLACE INTO cve_remediations
                        (cve_id, scope, component_name, fix_version, guidance,
                         workaround, code_search_hints, generated_by, generated_at,
-                        confidence, project_notes, verdict, rationale)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        confidence, project_notes, verdict, rationale, effort)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         cve_id,
                         scope,
@@ -1136,6 +1363,7 @@ class LLMClient:
                         remediation.get("project_notes", ""),
                         remediation.get("verdict", "affected"),
                         remediation.get("rationale", ""),
+                        self._tier("component")[1] or "",
                     ),
                 )
         except sqlite3.OperationalError:
@@ -1145,6 +1373,19 @@ class LLMClient:
                 self.cache_remediation(cve_id, remediation, scope=scope)
             except sqlite3.OperationalError as exc:
                 logger.warning(f"Remediation cache write failed: {exc}")
+
+    def _effort_dropped(self) -> bool:
+        """True when this thread's last call had its effort rejected.
+
+        Callers build cache keys before the call, tagged with the effort they
+        meant to send. A reply retried without effort does not belong under
+        that key, so it is returned but not cached; the next call from this
+        client sends no effort and is keyed and cached without it.
+        """
+        dropped = bool(getattr(self._call_state, "effort_dropped", False))
+        if dropped:
+            logger.debug("Not caching a reply whose effort was rejected")
+        return dropped
 
     def get_cached_summary(self, cache_key: str) -> str | None:
         """Look up cached AI summary (portfolio or project level, respects TTL)."""
@@ -1171,6 +1412,8 @@ class LLMClient:
         self, cache_key: str, scope: str, summary_text: str, model: str
     ) -> None:
         """Store an AI summary in the cache."""
+        if self._effort_dropped():
+            return
         try:
             with self._connection() as conn:
                 conn.execute(
@@ -1431,6 +1674,7 @@ class LLMClient:
                 "scope": scope,
                 "provider": self._provider,
                 "model": self._summary_model,
+                **self._effort_key("summary"),
             },
             sort_keys=True,
             default=str,
@@ -1586,6 +1830,7 @@ Be specific with component names and versions. Focus on actionable guidance."""
                 "scope": scope,
                 "provider": self._provider,
                 "model": self._summary_model,
+                **self._effort_key("summary"),
             },
             sort_keys=True,
             default=str,
@@ -1863,7 +2108,7 @@ Be specific with component names and versions."""
         return "\n".join(lines)
 
     # =========================================================================
-    # Component-Level Guidance (Haiku — full depth only)
+    # Component-Level Guidance (fast model — full depth only)
     # =========================================================================
 
     def generate_component_guidance(
@@ -1880,7 +2125,7 @@ Be specific with component names and versions."""
         """
         Generate component-level remediation guidance.
 
-        Uses Haiku for fast, cost-effective bulk generation.
+        Uses the fast (component-tier) model for bulk generation.
         Checks cache first to avoid redundant calls.
 
         Args:
@@ -1977,7 +2222,7 @@ CONFIDENCE: <high | medium | low>
         # providers or contexts doesn't silently reuse stale verdicts.
         # Mirrors the finding-guidance cache-key pattern at llm_client.py:1898.
         ctx_hash = self._deployment_ctx.context_hash() if self._deployment_ctx else ""
-        model_tag = f"{self._provider}:{self._component_model}"
+        model_tag = self._cache_tag("component")
         cache_key = (
             f"identity:{component_name}:{component_version}:{model_tag}:"
             f"{ctx_hash}:{','.join(sorted(cve_ids)[:15])}"
@@ -2053,7 +2298,7 @@ Answer with ONE LINE PER CVE in this exact format:
 <CVE-ID>: <does_not_apply | might_still_apply> | <one-sentence rationale citing code path, symbol, or CPE evidence>
 """
         ctx_hash = self._deployment_ctx.context_hash() if self._deployment_ctx else ""
-        model_tag = f"{self._provider}:{self._component_model}"
+        model_tag = self._cache_tag("component")
         cache_key = (
             f"applic:{component_name}:{component_version}:{model_tag}:"
             f"{ctx_hash}:{likely_product}:{nvd_product}:"
@@ -2500,7 +2745,7 @@ CONFIDENCE: <high (exact fix version confirmed via NVD data or advisory), medium
         return results
 
     # =========================================================================
-    # Finding-Level Triage Guidance (Haiku — full depth only)
+    # Finding-Level Triage Guidance (fast model — full depth only)
     # =========================================================================
 
     def generate_finding_guidance(
@@ -2534,7 +2779,7 @@ CONFIDENCE: <high (exact fix version confirmed via NVD data or advisory), medium
         # is no stable project id, scope is None and the cache is bypassed.
         scope = self._narrative_scope(project_ref)
         ctx_hash = self._deployment_ctx.context_hash() if self._deployment_ctx else ""
-        model_tag = f"{self._provider}:{self._component_model}"
+        model_tag = self._cache_tag("component")
         cache_key = f"finding:{scope}:{finding_id}:{model_tag}:{ctx_hash}"
         if scope is not None:
             cached_json = self.get_cached_summary(cache_key)
@@ -2683,7 +2928,7 @@ CONFIDENCE: <high (exact fix version confirmed via NVD data or advisory), medium
         eff = self._narrative_scope(scope)
         if eff is None:
             return None
-        return f"{eff}:{action_key}:{self._provider}:{self._summary_model}"
+        return f"{eff}:{action_key}:{self._cache_tag('summary')}"
 
     def generate_action_analysis(
         self, action_key: str, agent_prompt: str, *, scope: str | None = None

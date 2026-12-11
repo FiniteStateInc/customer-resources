@@ -1,5 +1,52 @@
 # Release Notes
 
+## Version 2.3.2 (December 2026)
+
+### AI guidance moves to Claude Sonnet 5.5
+
+On Anthropic, both AI tiers now default to `claude-sonnet-5-5`: summaries,
+`--ai-analysis` and the per-finding / per-component guidance. Before, they
+were Claude Opus 4.6 for summaries and Claude Sonnet 4.6 for bulk guidance.
+OpenAI, Copilot and Gemini defaults are unchanged, and `--ai-model-high` /
+`--ai-model-low` still override either tier.
+
+- **Thinking effort per tier.** Sonnet 5.5 thinks before it answers, and
+  thinking shares each call's token budget. Summary calls now ask for
+  `medium` effort and bulk calls for `low`, which keeps short guidance inside
+  its budget. Effort is sent only to models that accept it (Sonnet 4.6 and
+  later, Opus 4.5 and later, Haiku 5.5); older models such as Haiku 4.5 or
+  Sonnet 4.5 get the API default. If the API rejects the effort setting, the
+  call is repeated once without it, and that model gets no effort for the
+  rest of the run.
+- **Declined requests.** When the model declines a request, that piece of
+  guidance is reported as unavailable. Partial text is no longer parsed or
+  cached as guidance.
+- **One-time cache regeneration.** AI results are cached by model and effort,
+  so the first `--ai` run after upgrading regenerates every cached Anthropic
+  result, at the usual API cost. Later runs use the cache as before.
+
+### Thinking effort overrides
+
+```bash
+fs-report run --recipe "Triage Prioritization" --project "Router FW" \
+  --ai --ai-depth full --ai-effort-low medium
+```
+
+`--ai-effort-high` (summaries) and `--ai-effort-low` (per-finding and
+per-component guidance), or the `ai_effort_high` / `ai_effort_low` keys in
+`config.yaml`, take `low`, `medium`, `high`, `xhigh`, `max`, or `off`. `off`
+sends no effort setting, for a proxy or gateway that rejects it; a bare `off`
+in `config.yaml` (which YAML reads as `false`) means the same. Higher effort
+reasons more but runs slower and costs more. Overrides apply only on
+Anthropic, and only to models that accept effort.
+
+- An invalid level stops an `--ai` run with exit code 1. Without `--ai` it is
+  ignored with a warning.
+- The effort is part of the AI cache key, so changing it regenerates the
+  affected results. Runs that send no effort (other providers, older models,
+  `off`) keep their existing cache.
+- `fs-report config show` lists both keys as a run will read them.
+
 ## Version 2.3.1 (December 2026)
 
 ### SBOM Export: match-evidence files and the image hash

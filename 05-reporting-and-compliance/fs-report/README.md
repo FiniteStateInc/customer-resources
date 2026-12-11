@@ -373,11 +373,11 @@ The reporting kit supports AI-powered remediation guidance via the `--ai` flag. 
 
 | Provider | Env Variable | Models |
 |----------|-------------|--------|
-| **Anthropic** (default) | `ANTHROPIC_API_KEY` | Claude Opus / Haiku |
+| **Anthropic** (default) | `ANTHROPIC_API_KEY` | Claude Sonnet 5.5 / Sonnet 5.5 |
 | **OpenAI** | `OPENAI_API_KEY` | GPT-4o / GPT-4o-mini |
 | **GitHub Copilot** | `GITHUB_TOKEN` | GPT-4o / GPT-4o-mini |
 
-Override the default models with `--ai-model-high` / `--ai-model-low` CLI flags or the `ai_model_high` / `ai_model_low` config keys.
+Override the default models with `--ai-model-high` / `--ai-model-low` CLI flags or the `ai_model_high` / `ai_model_low` config keys. On Anthropic, summary calls ask for medium thinking effort and fast-model calls for low, when the model accepts it (Sonnet 4.6 and later, Opus 4.5 and later, Haiku 5.5); older models such as Haiku 4.5 or Sonnet 4.5 get the API default. Change either tier with `--ai-effort-high` / `--ai-effort-low` (or the `ai_effort_high` / `ai_effort_low` config keys): `low`, `medium`, `high`, `xhigh`, `max`, or `off` to send no effort setting, for a proxy that rejects it. Higher effort reasons more but runs slower and costs more. The effort is part of the AI cache key, so changing it regenerates cached guidance.
 
 ```bash
 # Auto-detect provider from env vars
@@ -387,7 +387,7 @@ fs-report run --recipe "Triage Prioritization" --ai --period 30d
 fs-report run --recipe "Triage Prioritization" --ai --ai-provider openai --period 30d
 
 # Custom model overrides
-fs-report run --recipe "Triage Prioritization" --ai --ai-model-high claude-sonnet-4-20250514 --period 30d
+fs-report run --recipe "Triage Prioritization" --ai --ai-model-high claude-sonnet-5-5 --period 30d
 
 # Export prompts for manual use (no API key required)
 fs-report run --recipe "Triage Prioritization" --ai-prompts --period 30d

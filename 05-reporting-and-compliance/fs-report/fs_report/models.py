@@ -1266,6 +1266,18 @@ class Config(BaseModel):
         description="LLM model for per-component guidance (fast/cheap tier). "
         "Overrides the built-in default for the active provider.",
     )
+    ai_effort_high: str | None = Field(
+        None,
+        description="Thinking effort for summaries: low, medium, high, xhigh, "
+        "max, or off (send none). Anthropic models that accept effort only; "
+        "defaults to medium.",
+    )
+    ai_effort_low: str | None = Field(
+        None,
+        description="Thinking effort for per-component guidance: low, medium, "
+        "high, xhigh, max, or off (send none). Anthropic models that accept "
+        "effort only; defaults to low.",
+    )
     ai_depth: str = Field(
         "summary",
         description="AI depth: 'summary' (portfolio/project) or 'full' (+ Critical/High components)",

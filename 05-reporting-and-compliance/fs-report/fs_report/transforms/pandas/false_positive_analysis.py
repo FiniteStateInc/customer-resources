@@ -664,6 +664,8 @@ def false_positive_analysis_transform(
                     provider=getattr(config, "ai_provider", None),
                     model_high=getattr(config, "ai_model_high", None),
                     model_low=getattr(config, "ai_model_low", None),
+                    effort_high=getattr(config, "ai_effort_high", None),
+                    effort_low=getattr(config, "ai_effort_low", None),
                     deployment_context=(
                         additional_data.get("deployment_context")
                         if additional_data
